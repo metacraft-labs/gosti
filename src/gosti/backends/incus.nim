@@ -905,6 +905,47 @@ proc lockedDatasetHolders*(name: string): string =
   except CatchableError:
     result = ""
 
+const CreateOperationBusyNeedle* = "busy running a \"create\" operation"
+  ## incusd's refusal to delete an instance whose create operation is still
+  ## running. MEASURED on a real incus 7.0 daemon (2026-11-06): the operation
+  ## ("Creating instance") reports ``may_cancel: true`` only while the image is
+  ## still downloading; afterwards ``incus init`` answers SIGINT with "This
+  ## operation can't be cancelled" and the operation runs to SUCCESS. So the
+  ## only reliable way to a deletable instance is to wait the operation out.
+
+proc createOperationIds(b: IncusBackend, name: string): seq[string] =
+  ## Ids of the running "Creating instance" operations whose resources name
+  ## ``name``. Empty when there is none, or when incus could not tell us
+  ## (the caller then falls back to the ordinary retry).
+  let l = b.runIncus(@["operation", "list", "--format", "csv"], timeoutSec = 60)
+  if l.exitCode != 0: return @[]
+  for row in l.stdout.splitLines():
+    let cols = row.split(',')
+    # id,class,description,status,may_cancel,created
+    if cols.len < 4 or cols[2] != "Creating instance" or
+       cols[3].toUpperAscii() != "RUNNING":
+      continue
+    let s = b.runIncus(@["operation", "show", cols[0]], timeoutSec = 60)
+    if s.exitCode == 0 and ("/instances/" & name) in s.stdout:
+      result.add(cols[0])
+
+proc waitCreateOperationsSec(b: IncusBackend, name: string,
+                             maxSec: int): bool =
+  ## Block until every running create operation of ``name`` has ended or
+  ## ``maxSec`` has passed. True only when there WAS one and none is left
+  ## running; false when none was found (nothing to wait for: the caller backs
+  ## off as usual instead of retrying hot) or one is still running. The server-side
+  ## ``/wait`` endpoint is used because ``incus operation`` has no ``wait``
+  ## verb; a finished or purged operation answers "not found", which is also
+  ## the success case.
+  let ids = b.createOperationIds(name)
+  if ids.len == 0: return false
+  for id in ids:
+    discard b.runIncus(@["query",
+      "/1.0/operations/" & id & "/wait?timeout=" & $max(1, maxSec)],
+      timeoutSec = max(1, maxSec) + 30)
+  b.createOperationIds(name).len == 0
+
 proc destroyContainerVerified*(b: IncusBackend, name: string;
                                budgetSec = DefaultDestroyBudgetSec;
                                sleeper: proc (ms: int) = nil) =
@@ -1017,6 +1058,13 @@ proc destroyContainerVerified*(b: IncusBackend, name: string;
       (if transient: "transient" else: "unexpected") & "): " & lastOutput)
     if spentSec() + (delayMs.float / 1000.0) > budgetSec.float:
       break
+    # The delete was refused because the instance's CREATE is still running
+    # (GARM gave up on it at its deadline). Backing off cannot help: wait the
+    # operation out, bounded by what is left of the budget, then retry at once.
+    if CreateOperationBusyNeedle in lastOutput:
+      let left = max(1, int(budgetSec.float - spentSec()))
+      if b.waitCreateOperationsSec(name, left):
+        continue
     doSleep(delayMs)
     sleptMs += delayMs
     delayMs = min(delayMs * 2, 30_000)

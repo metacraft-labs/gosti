@@ -75,15 +75,18 @@ proc fakeIncus(work: string; createOpEndsAfterWaits = 0): string =
     "  operation)\n" &
     "    case \"$2\" in\n" &
     "      list) [ -e \"$W/op\" ] && echo '" & OpId &
-    ",TASK,Creating instance,RUNNING,YES'; exit 0 ;;\n" &
-    "      wait|delete) rm -f \"$W/op\"; exit 0 ;;\n" &
+    ",task,Creating instance,RUNNING,NO,2026/11/06 07:24 EET'; exit 0 ;;\n" &
+    "      show) [ -e \"$W/op\" ] && printf 'id: %s\\nresources:\\n  instances:\\n    - /1.0/instances/%s\\nmay_cancel: false\\n' \"$3\" \"$(cat \"$W/op\")\"; exit 0 ;;\n" &
+    "      delete) echo 'Error: This operation can'\\''t be cancelled' >&2; exit 1 ;;\n" &
     "    esac; exit 0 ;;\n" &
+    "  query)\n" &
+    "    rm -f \"$W/op\"; echo 'Error: not found' >&2; exit 1 ;;\n" &
     "  delete)\n" &
     "    t=$2; [ \"$t\" = '--force' ] && t=$3\n" &
     "    if [ -e \"$W/op\" ]; then\n" &
-    "      echo 'Error: Failed deleting instance \\\"'$t'\\\" in project \\\"default\\\": " &
+    "      echo 'Error: Failed deleting instance \"'$t'\" in project \"default\": " &
     "Failed to create instance delete operation: Instance is busy running a " &
-    "\\\"create\\\" operation' >&2\n" &
+    "\"create\" operation' >&2\n" &
     "      exit 1\n" &
     "    fi\n" &
     "    grep -v \"^$t,\" \"$W/containers\" > \"$W/c.tmp\"; " &
@@ -100,7 +103,7 @@ suite "incus teardown while the create operation is still running (TF1)":
     let work = createTempDir("vmh-delete-during-create", "")
     defer: removeDir(work)
     writeFile(work / "containers", "garm-x,RUNNING\ngarm-other,RUNNING\n")
-    writeFile(work / "op", "in flight\n")
+    writeFile(work / "op", "garm-x")
     var slept = 0
     let ib = IncusBackend(newIncusBackend(@[fakeIncus(work)]))
     # RED today: the loop retries `delete` until the (virtual) 240 s budget
