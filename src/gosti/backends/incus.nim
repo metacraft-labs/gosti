@@ -476,6 +476,11 @@ proc incusCreateLockDir*(): string =
   if result.len == 0: result = getEnv("RUNTIME_DIRECTORY").strip()
   if result.len == 0: result = getTempDir()
 
+const CreateSlotBusy* = cint(-2)
+  ## `acquireCreateSlot(failOpen = false)`: every slot stayed held for the whole
+  ## wait, so the create must NOT start (a start would add an incusd operation
+  ## that cannot be cancelled once past the image download).
+
 proc createSlotPrefix*(base: string): string =
   ## Lock-file prefix for one base image: per base image is per GARM
   ## provider in practice (each provider maps its own image alias).
@@ -493,11 +498,13 @@ when defined(posix):
   const LockNb = cint(4)
 
   proc acquireCreateSlot*(base: string, slots: int,
-                          waitSec: int): cint =
+                          waitSec: int, failOpen = true): cint =
     ## Take one of ``slots`` host-wide flock slots for creates of ``base``.
     ## Returns the held fd (close it to release), or -1 when ``slots <= 0``
     ## (unlimited) or no slot freed up within ``waitSec`` (the create then
-    ## proceeds unthrottled rather than failing the job).
+    ## proceeds unthrottled rather than failing the job). With
+    ## ``failOpen = false`` a wait that times out returns ``CreateSlotBusy``
+    ## instead, and the caller must refuse the create.
     if slots <= 0: return -1
     let prefix = createSlotPrefix(base)
     let deadline = epochTime() + waitSec.float
@@ -516,7 +523,8 @@ when defined(posix):
         stderr.writeLine("gosti: GOSTI_INCUS_CREATE_CONCURRENCY=" & $slots &
           " ignored: cannot open lock files under " & prefix.parentDir)
         return -1
-      if epochTime() > deadline: return -1
+      if epochTime() > deadline:
+        return (if failOpen: cint(-1) else: CreateSlotBusy)
       sleep(1000)
 
   proc releaseCreateSlot*(fd: cint) =
@@ -546,7 +554,8 @@ static int gosti_try_create_slot(const wchar_t *path, int *contended) {
     {.importc: "gosti_try_create_slot", nodecl.}
   proc closeCreateSlot(fd: cint): cint {.importc: "_close", header: "<io.h>".}
 
-  proc acquireCreateSlot*(base: string, slots: int, waitSec: int): cint =
+  proc acquireCreateSlot*(base: string, slots: int, waitSec: int,
+                          failOpen = true): cint =
     ## A non-inherited CRT descriptor holds a Windows exclusive file share.
     ## A second open conflicts even in the same process; process exit releases
     ## the share automatically. This matches the POSIX flock lifetime.
@@ -565,13 +574,15 @@ static int gosti_try_create_slot(const wchar_t *path, int *contended) {
         stderr.writeLine("gosti: GOSTI_INCUS_CREATE_CONCURRENCY=" & $slots &
           " ignored: cannot open lock files under " & prefix.parentDir)
         return -1
-      if epochTime() > deadline: return -1
+      if epochTime() > deadline:
+        return (if failOpen: cint(-1) else: CreateSlotBusy)
       sleep(1000)
 
   proc releaseCreateSlot*(fd: cint) =
     if fd >= 0: discard closeCreateSlot(fd)
 else:
-  proc acquireCreateSlot*(base: string, slots: int, waitSec: int): cint = -1
+  proc acquireCreateSlot*(base: string, slots: int, waitSec: int,
+                          failOpen = true): cint = -1
   proc releaseCreateSlot*(fd: cint) = discard
 
 proc containerExists*(b: IncusBackend, name: string): bool =
@@ -2220,9 +2231,17 @@ proc provisionEphemeralClone*(b: IncusBackend,
     launchArgs.add(p)
   # Throttle concurrent creates of this base image host-wide (opt-in), so a
   # burst of retries cannot multiply incusd operations. The wait is bounded by
-  # the init timeout; past it the create proceeds rather than failing.
+  # the init timeout; past it the create is REFUSED (GARM retries it later).
+  # It used to proceed unthrottled, which on a loaded host stacked up
+  # incusd create operations that cannot be cancelled (F14.2, TF2b).
   let createSlot = acquireCreateSlot(base, incusCreateConcurrency(),
-                                     incusInitTimeoutSec())
+                                     incusInitTimeoutSec(), failOpen = false)
+  if createSlot == CreateSlotBusy:
+    raise newGostiError($b.id, lpProvisioning,
+      "create queue full: " & $incusCreateConcurrency() &
+      " create(s) of " & base & " already in flight after waiting " &
+      $incusInitTimeoutSec() & "s; not starting " & spec.name &
+      " (retry later)")
   defer: releaseCreateSlot(createSlot)
   var holder: RunQuotaVmHolder
   var holding = false
