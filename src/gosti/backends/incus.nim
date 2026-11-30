@@ -1245,7 +1245,12 @@ proc applyConfig(b: IncusBackend, name: string, spec: EphemeralIncusSpec) =
         r.stdout)
 
 proc setRequiredConfig(b: IncusBackend, name, key, value: string) =
-  let r = b.runIncus(@["config", "set", name, key, value],
+  # ``--`` ends incus's options, so a value (a RunQuota session group a
+  # caller chose, say) that starts with ``-`` is read as part of the
+  # setting, not as an option. The ``<key>=<value>`` form: incus deprecates
+  # the separate-arguments one. Incus splits at the FIRST ``=``, so a value
+  # may contain ``=``.
+  let r = b.runIncus(@["config", "set", "--", name, key & "=" & value],
                      timeoutSec = incusConfigTimeoutSec())
   if r.exitCode != 0:
     raise newGostiError($b.id, lpProvisioning,

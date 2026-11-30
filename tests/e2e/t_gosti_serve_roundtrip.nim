@@ -197,9 +197,9 @@ suite "t_gosti_serve_roundtrip":
       check readFile(incusLog).strip().splitLines() == @[
         "info remote-capability",
         "init runner-base remote-capability",
-        "config set remote-capability security.nesting true",
-        "config set remote-capability security.syscalls.intercept.mknod true",
-        "config set remote-capability security.syscalls.intercept.setxattr true",
+        "config set -- remote-capability security.nesting=true",
+        "config set -- remote-capability security.syscalls.intercept.mknod=true",
+        "config set -- remote-capability security.syscalls.intercept.setxattr=true",
         "config device add remote-capability kvm unix-char source=/dev/kvm " &
           "path=/dev/kvm mode=0666",
         "start remote-capability",

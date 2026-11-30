@@ -142,11 +142,11 @@ suite "Incus ephemeral operator capabilities":
     let lines = readFile(logPath).strip().splitLines()
     let initPos = lines.lineIndex("init runner-base nested")
     let nestingPos = lines.lineIndex(
-      "config set nested security.nesting true")
+      "config set -- nested security.nesting=true")
     let mknodPos = lines.lineIndex(
-      "config set nested security.syscalls.intercept.mknod true")
+      "config set -- nested security.syscalls.intercept.mknod=true")
     let setxattrPos = lines.lineIndex(
-      "config set nested security.syscalls.intercept.setxattr true")
+      "config set -- nested security.syscalls.intercept.setxattr=true")
     let devicePos = lines.lineIndex(
       "config device add nested kvm unix-char source=/dev/kvm " &
       "path=/dev/kvm mode=0666")
@@ -181,7 +181,7 @@ suite "Incus ephemeral operator capabilities":
     let initPos = lines.lineIndex("init runner-base capped")
     let cpuPos = lines.lineIndex("config set capped limits.cpu 6")
     let memPos = lines.lineIndex("config set capped limits.memory 16384MiB")
-    let nestingPos = lines.lineIndex("config set capped security.nesting true")
+    let nestingPos = lines.lineIndex("config set -- capped security.nesting=true")
     let startPos = lines.lineIndex("start capped")
     check initPos >= 0
     check cpuPos > initPos
@@ -221,7 +221,7 @@ suite "Incus ephemeral operator capabilities":
     discard b.provisionEphemeralClone(EphemeralIncusSpec(
       name: "kvm-only", nestedKvm: true))
     let joined = readFile(logPath)
-    check "config set kvm-only security.nesting true" in joined
+    check "config set -- kvm-only security.nesting=true" in joined
     check "config device add kvm-only kvm unix-char source=/dev/kvm " &
       "path=/dev/kvm mode=0666" in joined
     check "security.syscalls.intercept.mknod" notin joined
@@ -246,7 +246,7 @@ suite "Incus ephemeral operator capabilities":
     let callerValue = lines.lineIndex(
       "config set fixed-policy security.nesting false")
     let fixedValue = lines.lineIndex(
-      "config set fixed-policy security.nesting true")
+      "config set -- fixed-policy security.nesting=true")
     let startPos = lines.lineIndex("start fixed-policy")
     check callerValue >= 0
     check callerValue < fixedValue
@@ -293,7 +293,7 @@ suite "Incus ephemeral operator capabilities":
       (suffix: "raw-config", command:
         "config set fail-raw-config limits.cpu 2"),
       (suffix: "nesting", command:
-        "config set fail-nesting security.nesting true"),
+        "config set -- fail-nesting security.nesting=true"),
       (suffix: "device", command:
         "config device add fail-device kvm unix-char source=/dev/kvm " &
           "path=/dev/kvm mode=0666"),

@@ -123,7 +123,7 @@ suite "host RunQuota in an Incus container: the create":
     let lines = readFile(logPath).strip().splitLines()
     let initPos = lines.lineIndex("init runner-base rq")
     let envPos = lines.lineIndex(
-      "config set rq environment.RUNQUOTA_SESSION agent-session-1")
+      "config set -- rq environment.RUNQUOTA_SESSION=agent-session-1")
     let startPos = lines.lineIndex("start rq")
     let readyPos = lines.lineIndex("exec rq -- true")
     let dirPos = lines.lineIndex("exec rq -- sh -c mkdir -p \"$1\" && " &
@@ -150,7 +150,7 @@ suite "host RunQuota in an Incus container: the create":
         discard b.provisionEphemeralClone(EphemeralIncusSpec(
           name: "rqg", shareHostRunQuota: true, runquotaSession: "ci-job-42"))
     let joined = readFile(logPath)
-    check "config set rqg environment.RUNQUOTA_SESSION ci-job-42" in joined
+    check "config set -- rqg environment.RUNQUOTA_SESSION=ci-job-42" in joined
     check "agent-session-1" notin joined
     check expectedProxy("rqg", "/run/runquota/runquotad.sock") in joined
 
@@ -196,6 +196,17 @@ suite "host RunQuota in an Incus container: the create":
         discard b.provisionEphemeralClone(EphemeralIncusSpec(
           name: "rqd", shareHostRunQuota: true))
     check readFile(logPath).strip().splitLines() == @["info rqc", "info rqd"]
+
+  test "a session starting with '-' reaches incus after '--', as a value":
+    # The CLI is the operator's own authority and admits such a name; incus
+    # must still read it as the value, not as one of its options.
+    let work = createTempDir("gosti-incus-rq-dash", "")
+    defer: removeDir(work)
+    let (b, logPath) = newShimBackend(work)
+    discard b.provisionEphemeralClone(EphemeralIncusSpec(
+      name: "rqd", shareHostRunQuota: true, runquotaSession: "-x"))
+    check "config set -- rqd environment.RUNQUOTA_SESSION=-x" in
+      readFile(logPath).strip().splitLines()
 
   test "a device that cannot be added removes the container":
     let work = createTempDir("gosti-incus-rq-fail", "")
