@@ -387,7 +387,8 @@ suite "incus container builds lease from the host daemon":
         IncusRunQuotaDevice], timeoutSec = 60)
       check removed.exitCode == 0
       let after = startProcess(binDir / "runquota", args = @["run",
-        "--verbose", "--width", $BudgetCpus, "--", "/bin/true"],
+        # `/bin/sh`, not `/bin/true`: NixOS has only the former.
+        "--verbose", "--width", $BudgetCpus, "--", "/bin/sh", "-c", "true"],
         env = hostEnv, options = {poStdErrToStdOut})
       started.add(after)
       # On POSIX `waitForExit` kills a process still running at its bound, so
