@@ -6,7 +6,10 @@
 ##
 ## Mock justification: a native copy of this test stands in for the Incus
 ## executable and records its exact argv, so the device configuration and
-## the order of every call can be asserted without an Incus daemon. The
+## the order of every call can be asserted without an Incus daemon. It also
+## answers the guest's ``getent`` lookups (no such entry unless a test
+## configures one), so guests with and without a ``runquota`` group and
+## account can be described without building an image for each. The
 ## backend, the environment, the filesystem and the subprocess boundary are
 ## real. The same capability against real Incus and a real ``runquotad`` is
 ## ``tests/e2e/t_incus_runquota_host_budget.nim``.
@@ -27,11 +30,68 @@ if getAppFilename().extractFilename == IncusFixtureName:
     quit(17)
   if command.startsWith("info "):
     quit(1)
+  # `exec <c> -- getent <database> <key>`: the configured answer for the
+  # database, else getent's "no such entry" (exit 2).
+  const getentMark = " -- getent "
+  let at = command.find(getentMark)
+  if command.startsWith("exec ") and at >= 0:
+    let database = command[at + getentMark.len .. ^1].split(' ')[0]
+    let answers = cfg{"getent"}
+    if answers != nil and answers.hasKey(database):
+      stdout.write(answers[database]["out"].getStr())
+      quit(answers[database]["code"].getInt())
+    quit(2)
+  # `exec <c> -- cat <file>`: the configured file, else an empty one.
+  const catMark = " -- cat "
+  let catAt = command.find(catMark)
+  if command.startsWith("exec ") and catAt >= 0:
+    let file = command[catAt + catMark.len .. ^1]
+    let files = cfg{"files"}
+    if files != nil and files.hasKey(file):
+      stdout.write(files[file]["out"].getStr())
+      quit(files[file]["code"].getInt())
+    quit(0)
+  # Like Incus, remember the owner and mode the rendezvous directory and the
+  # proxy device's socket were given, and report them to `stat` -- unless
+  # the test configures a different answer (a guest that did not honour
+  # them).
+  let statePath = getAppFilename() & ".state"
+  var state = if fileExists(statePath): parseFile(statePath) else: newJObject()
+  const dirMark = " gosti-runquota-dir /run/runquota "
+  let dirAt = command.find(dirMark)
+  if command.startsWith("exec ") and dirAt >= 0:
+    let rest = command[dirAt + dirMark.len .. ^1].split(' ')
+    state["dir"] = %(rest[0] & " " & rest[1].strip(trailing = false,
+                                                  chars = {'0'}))
+    writeFile(statePath, $state)
+    quit(0)
+  if command.startsWith("config device add ") and " proxy " in command:
+    var uid, gid, mode = ""
+    for word in command.split(' '):
+      if word.startsWith("uid="): uid = word[4 .. ^1]
+      elif word.startsWith("gid="): gid = word[4 .. ^1]
+      elif word.startsWith("mode="):
+        mode = word[5 .. ^1].strip(trailing = false, chars = {'0'})
+    state["socket"] = %(uid & ":" & gid & " " & mode)
+    writeFile(statePath, $state)
+    quit(0)
+  if command.startsWith("exec ") and " -- stat -c " in command:
+    let forced = cfg{"stat"}
+    if forced != nil and forced.kind == JObject:
+      stdout.write(forced["out"].getStr())
+      quit(forced["code"].getInt())
+    stdout.write(state{"dir"}.getStr() & "\n" & state{"socket"}.getStr() &
+                 "\n")
+    quit(0)
   quit(0)
 
-proc writeIncusShim(path, logPath: string; failPrefix = "") =
+proc writeIncusShim(path, logPath: string; failPrefix = "";
+                    getent = newJObject(); files = newJObject();
+                    stat: JsonNode = newJNull()) =
   copyFileWithPermissions(getAppFilename(), path)
-  writeFile(path & ".json", $(%*{"log": logPath, "fail": failPrefix}))
+  writeFile(path & ".json", $(%*{"log": logPath, "fail": failPrefix,
+                                 "getent": getent, "files": files,
+                                 "stat": stat}))
 
 proc lineIndex(lines: seq[string], wanted: string): int =
   for i, line in lines:
@@ -48,18 +108,35 @@ template withEnv(key, value: string; body: untyped) =
   finally:
     if hadIt: putEnv(key, previous) else: delEnv(key)
 
-proc newShimBackend(work: string; failPrefix = ""): (IncusBackend, string) =
+proc newShimBackend(work: string; failPrefix = "";
+                    getent = newJObject(); files = newJObject();
+                    stat: JsonNode = newJNull()): (IncusBackend, string) =
   let logPath = work / "argv.log"
   let shim = work / IncusFixtureName
-  writeIncusShim(shim, logPath, failPrefix)
+  writeIncusShim(shim, logPath, failPrefix, getent, files, stat)
   (newIncusBackend(incusCmd = @[shim], baseImage = "runner-base"), logPath)
 
-proc expectedProxy(container, endpoint: string): string =
+proc expectedProxy(container, endpoint: string;
+                   guestOwner = "uid=0 gid=0 mode=0600"): string =
   let creds = hostRunQuotaCredentials(endpoint)
   "config device add " & container & " runquota proxy connect=unix:" &
     endpoint & " listen=unix:/run/runquota/runquotad.sock bind=container " &
-    "uid=0 gid=0 mode=0600 security.uid=" & $creds.uid & " security.gid=" &
+    guestOwner & " security.uid=" & $creds.uid & " security.gid=" &
     $creds.gid
+
+proc expectedDir(container, owner, mode: string): string =
+  ## The logged ``incus exec`` that creates the guest rendezvous directory.
+  "exec " & container & " -- sh -c mkdir -p \"$1\" && chown \"$2\" \"$1\" " &
+    "&& chmod \"$3\" \"$1\" gosti-runquota-dir /run/runquota " & owner & " " &
+    mode
+
+# A guest whose image carries a `runquota` system group (gid 102, with
+# `runner` in it) and a `runquota` system account (uid 101), as Alpine's
+# `addgroup -S` / `adduser -S` print them.
+let guestWithRunQuota = %*{
+  "group": {"code": 0, "out": "runquota:x:102:runquota,runner\n"},
+  "passwd": {"code": 0,
+             "out": "runquota:x:101:102::/home/runquota:/sbin/nologin\n"}}
 
 # The create judges the host socket's directory as RunQuota judges its own
 # rendezvous, so every create here forwards to an endpoint in a directory
@@ -138,6 +215,165 @@ suite "host RunQuota in an Incus container: device and credentials":
       check effectiveRunQuotaSession(EphemeralIncusSpec(
         shareHostRunQuota: true)) == ""
 
+suite "host RunQuota in an Incus container: who may connect in the guest":
+  test "getent's answer is read strictly":
+    # No such entry.
+    let none = parseGetentAnswer("group", "runquota", 2, "")
+    check not none.found
+    check none.problem == ""
+    # One well-formed entry, with unrelated stderr lines around it.
+    let g = parseGetentAnswer("group", "runquota", 0,
+      "warning: something\nrunquota:x:102:runquota,runner\n")
+    check g.found
+    check g.id == 102
+    check g.problem == ""
+    let empty = parseGetentAnswer("group", "runquota", 0, "runquota:x:0:\r\n")
+    check empty.found and empty.id == 0
+    let p = parseGetentAnswer("passwd", "runquota", 0,
+      "runquota:x:101:102::/home/runquota:/sbin/nologin\n")
+    check p.found
+    check p.id == 101
+    # The uid field, not the gid: an account whose gid differs.
+    check parseGetentAnswer("passwd", "runquota", 0,
+      "runquota:x:999:5::/:/bin/false").id == 999
+    # A longer name with the same prefix is not this entry.
+    check parseGetentAnswer("group", "runquota", 0,
+      "runquotas:x:7:\n").problem.len > 0
+    # Refused, never read as "absent".
+    for (exitCode, output) in [
+        (127, "sh: getent: not found"),   # no getent in the guest
+        (1, "Unknown database"),          # getent's own usage error
+        (-1, ""),                         # incus exec timed out
+        (0, ""),                          # success with nothing printed
+        (0, "runquota:x:102\n"),          # too few fields
+        (0, "runquota:x:102:a:b\n"),      # too many fields
+        (0, "runquota:x::\n"),            # empty id
+        (0, "runquota:x:-1:\n"),          # negative
+        (0, "runquota:x:+5:\n"),          # signed
+        (0, "runquota:x: 5:\n"),          # padded
+        (0, "runquota:x:0x10:\n"),        # not decimal
+        (0, "runquota:x:4294967295:\n"),  # (gid_t)-1
+        (0, "runquota:x:99999999999:\n"), # overflows a gid
+        (0, "runquota:x:5:\nrunquota:x:6:\n")]: # ambiguous
+      let r = parseGetentAnswer("group", "runquota", exitCode, output)
+      checkpoint($exitCode & " " & output)
+      check not r.found
+      check r.problem.len > 0
+    check parseGetentAnswer("group", "runquota", 0,
+      "runquota:x:4294967294:\n").id == 4294967294'i64
+    for bad in ["runquota:x:101:102::/home", "runquota:x:abc:102::/:/bin/sh"]:
+      checkpoint(bad)
+      check parseGetentAnswer("passwd", "runquota", 0, bad).problem.len > 0
+
+  test "a guest without getent is recognised, and its files read strictly":
+    check getentMissing(127, "")
+    check getentMissing(126, "exec: \"getent\": executable file not found in $PATH")
+    check getentMissing(1, "sh: getent: not found")
+    check not getentMissing(0, "runquota:x:1:")
+    check not getentMissing(2, "")
+    check not getentMissing(1, "Unknown database")
+    check not getentMissing(-1, "")
+    let g = parseAccountFile("group", "runquota", 0,
+      "root:x:0:\nrunquota:x:102:runner\nrunquotas:x:9:\n")
+    check g.found and g.id == 102 and g.problem == ""
+    let p = parseAccountFile("passwd", "runquota", 0,
+      "root:x:0:0:root:/root:/bin/sh\nrunquota:x:101:102::/:/sbin/nologin\n")
+    check p.found and p.id == 101
+    # No line for the name in a readable file: absent.
+    let none = parseAccountFile("group", "runquota", 0, "root:x:0:\n")
+    check not none.found and none.problem == ""
+    check not parseAccountFile("group", "runquota", 0, "").found
+    # Refused: unreadable, duplicated, malformed, bad id.
+    for (exitCode, output) in [
+        (1, "cat: can't open '/etc/group': No such file or directory"),
+        (0, "runquota:x:5:\nrunquota:x:6:\n"),
+        (0, "runquota:x:5\n"),
+        (0, "runquota:x:-5:\n")]:
+      checkpoint($exitCode & " " & output)
+      let r = parseAccountFile("group", "runquota", exitCode, output)
+      check not r.found
+      check r.problem.len > 0
+    check accountFile("group") == "/etc/group"
+    check accountFile("passwd") == "/etc/passwd"
+
+  test "the rendezvous read back from the guest must match the layout":
+    let shared = RunQuotaGuestLayout(
+      dirUid: 101, dirGid: 102, dirMode: 0o750,
+      socketUid: 101, socketGid: 102, socketMode: 0o660)
+    check runquotaRendezvousProblem(shared, 0, "101:102 750\n101:102 660\n") == ""
+    check runquotaRendezvousProblem(RunQuotaSingleUserGuestLayout, 0,
+      "0:0 700\n0:0 600\n") == ""
+    check "expected 101:102 0750" in runquotaRendezvousProblem(shared, 0,
+      "0:0 750\n101:102 660\n")
+    check "expected 101:102 0660" in runquotaRendezvousProblem(shared, 0,
+      "101:102 750\n101:102 666\n")
+    for bad in ["", "101:102 750\n", "101:102 750\n101:102 660\nx\n",
+                "101:102 75x\n101:102 660\n", "101 750\n101:102 660\n",
+                "101:102\n101:102 660\n"]:
+      checkpoint(bad)
+      check runquotaRendezvousProblem(shared, 0, bad).len > 0
+    check "exited 1" in runquotaRendezvousProblem(shared, 1, "no such file")
+    check runquotaRendezvousStatArgs("c1") == @["exec", "c1", "--", "stat",
+      "-c", "%u:%g %a", "--", "/run/runquota", "/run/runquota/runquotad.sock"]
+
+  test "account-file entries may be indented, and errors omit the file":
+    # glibc's nss_files skips leading blanks before an entry.
+    let g = parseAccountFile("group", "runquota", 0,
+      "root:x:0:\n  \trunquota:x:102:runner\n")
+    check g.found and g.id == 102
+    let dup = parseAccountFile("passwd", "runquota", 0,
+      "secret-user:x:5:5::/:/bin/sh\nrunquota:x:1:1::/:/x\n runquota:x:2:2::/:/x\n")
+    check "reading /etc/passwd for runquota printed 2 entries for " &
+      "'runquota', expected 1" == dup.problem
+    check "secret-user" notin dup.problem
+
+  test "the layout follows the guest's group and account":
+    let absent = GuestIdLookup(found: false, id: -1)
+    let group = GuestIdLookup(found: true, id: 102)
+    let account = GuestIdLookup(found: true, id: 101)
+    # Neither: root only, as before.
+    let single = runquotaGuestLayout(absent, absent)
+    check single.problem == ""
+    check single.layout == RunQuotaSingleUserGuestLayout
+    check single.layout.dirMode == 0o700
+    check single.layout.socketMode == 0o600
+    check single.layout.dirUid == 0 and single.layout.socketGid == 0
+    # Both: owned by the account, in the group, group-accessible.
+    let shared = runquotaGuestLayout(group, account)
+    check shared.problem == ""
+    check shared.layout == RunQuotaGuestLayout(
+      dirUid: 101, dirGid: 102, dirMode: 0o750,
+      socketUid: 101, socketGid: 102, socketMode: 0o660)
+    # One without the other: refused.
+    check "but no 'runquota' account" in runquotaGuestLayout(group, absent).problem
+    check "but no 'runquota' group" in runquotaGuestLayout(absent, account).problem
+    # A lookup that failed is refused whatever the other said.
+    let failed = GuestIdLookup(found: false, id: -1, problem: "getent exited 127")
+    check runquotaGuestLayout(failed, account).problem == "getent exited 127"
+    check runquotaGuestLayout(group, failed).problem == "getent exited 127"
+    check runquotaGuestLayout(failed, absent).problem == "getent exited 127"
+
+  test "the directory and the device carry the layout":
+    let shared = RunQuotaGuestLayout(
+      dirUid: 101, dirGid: 102, dirMode: 0o750,
+      socketUid: 101, socketGid: 102, socketMode: 0o660)
+    check runquotaGuestDirArgs("c1", shared) == @[
+      "exec", "c1", "--", "sh", "-c",
+      "mkdir -p \"$1\" && chown \"$2\" \"$1\" && chmod \"$3\" \"$1\"",
+      "gosti-runquota-dir", "/run/runquota", "101:102", "0750"]
+    check runquotaGuestDirArgs("c1", RunQuotaSingleUserGuestLayout)[^2 .. ^1] ==
+      @["0:0", "0700"]
+    # The guest side changes; the host forwarder's credentials do not.
+    check runquotaProxyDeviceArgs("c1", "/run/runquota/runquotad.sock",
+                                  1000, 953, shared) == @[
+      "config", "device", "add", "c1", "runquota", "proxy",
+      "connect=unix:/run/runquota/runquotad.sock",
+      "listen=unix:/run/runquota/runquotad.sock",
+      "bind=container", "uid=101", "gid=102", "mode=0660",
+      "security.uid=1000", "security.gid=953"]
+    check modeOctal(0o600) == "0600"
+    check modeOctal(0o750) == "0750"
+
 suite "host RunQuota in an Incus container: the host socket":
   test "the rendezvous directory is trusted like RunQuota trusts it":
     let rv = createTempDir("grqt-", "", "/tmp")
@@ -207,19 +443,26 @@ suite "host RunQuota in an Incus container: the create":
       "config set -- rq environment.RUNQUOTA_SESSION=agent-session-1")
     let startPos = lines.lineIndex("start rq")
     let readyPos = lines.lineIndex("exec rq -- true")
-    let dirPos = lines.lineIndex("exec rq -- sh -c mkdir -p \"$1\" && " &
-      "chown 0:0 \"$1\" && chmod 0700 \"$1\" gosti-runquota-dir /run/runquota")
+    let groupPos = lines.lineIndex("exec rq -- getent group runquota")
+    let accountPos = lines.lineIndex("exec rq -- getent passwd runquota")
+    let dirPos = lines.lineIndex(expectedDir("rq", "0:0", "0700"))
     let devicePos = lines.lineIndex(expectedProxy("rq", rqHomeEndpoint))
     let probePos = lines.lineIndex(
       "exec rq -- test -S /run/runquota/runquotad.sock")
+    let statPos = lines.lineIndex("exec rq -- stat -c %u:%g %a -- " &
+      "/run/runquota /run/runquota/runquotad.sock")
     checkpoint(lines.join("\n"))
     check initPos >= 0
     check initPos < envPos
     check envPos < startPos
     check startPos < readyPos
-    check readyPos < dirPos
+    check readyPos < groupPos
+    check readyPos < accountPos
+    check groupPos < dirPos
+    check accountPos < dirPos
     check dirPos < devicePos
     check devicePos < probePos
+    check probePos < statPos
     check lines.join("\n").find("launch runner-base rq") < 0
 
   test "an explicit group wins over the creating process's":
@@ -460,6 +703,168 @@ suite "host RunQuota in an Incus container: the create":
     let lines = readFile(logPath).strip().splitLines()
     check lines[^1] == "delete --force rqf"
     check lines.join("\n").find("test -S") < 0
+
+  test "a guest with a runquota group and account gets a rendezvous for the group":
+    # A CI job runs as an unprivileged guest user in the group. RunQuota's
+    # client there demands an 0750 directory owned by the runquota account
+    # in group runquota, and connects through a 0660 socket in that group.
+    let work = createTempDir("gosti-incus-rq-group", "")
+    defer: removeDir(work)
+    let (b, logPath) = newShimBackend(work, getent = guestWithRunQuota)
+    withEnv("RUNQUOTA_SOCKET", rqHomeEndpoint):
+      discard b.provisionEphemeralClone(EphemeralIncusSpec(
+        name: "rqs", shareHostRunQuota: true))
+    let lines = readFile(logPath).strip().splitLines()
+    checkpoint(lines.join("\n"))
+    let dirPos = lines.lineIndex(expectedDir("rqs", "101:102", "0750"))
+    let devicePos = lines.lineIndex(expectedProxy("rqs", rqHomeEndpoint,
+      "uid=101 gid=102 mode=0660"))
+    let probePos = lines.lineIndex(
+      "exec rqs -- test -S /run/runquota/runquotad.sock")
+    check dirPos >= 0
+    check dirPos < devicePos
+    check devicePos < probePos
+    # Never the root-only layout as well.
+    check lines.lineIndex(expectedDir("rqs", "0:0", "0700")) < 0
+    check lines.lineIndex(expectedProxy("rqs", rqHomeEndpoint)) < 0
+
+  test "a guest with only one of the group and the account fails the create":
+    for (label, answers) in [
+        ("group only", %*{"group": guestWithRunQuota["group"]}),
+        ("account only", %*{"passwd": guestWithRunQuota["passwd"]})]:
+      checkpoint(label)
+      let work = createTempDir("gosti-incus-rq-half", "")
+      defer: removeDir(work)
+      let (b, logPath) = newShimBackend(work, getent = answers)
+      var message = ""
+      try:
+        withEnv("RUNQUOTA_SOCKET", rqHomeEndpoint):
+          discard b.provisionEphemeralClone(EphemeralIncusSpec(
+            name: "rqh1", shareHostRunQuota: true))
+      except GostiError as e:
+        message = e.msg
+      checkpoint(message)
+      check "would each expect a different owner" in message
+      let lines = readFile(logPath).strip().splitLines()
+      check lines[^1] == "delete --force rqh1"
+      check lines.join("\n").find("mkdir -p") < 0
+      check lines.join("\n").find("config device add rqh1 runquota") < 0
+
+  test "a guest lookup that cannot be read fails the create":
+    for (label, answers, wanted) in [
+        ("getent fails for another reason", %*{"group": {"code": 1,
+          "out": "Unknown database\n"}}, "exited 1"),
+        ("a non-numeric gid", %*{"group": {"code": 0,
+          "out": "runquota:x:abc:\n"}, "passwd":
+          guestWithRunQuota["passwd"]}, "not a decimal"),
+        ("two entries", %*{"group": guestWithRunQuota["group"], "passwd":
+          {"code": 0, "out": "runquota:x:101:102::/:/sbin/nologin\n" &
+            "runquota:x:0:0::/:/bin/sh\n"}}, "2 entries")]:
+      checkpoint(label)
+      let work = createTempDir("gosti-incus-rq-bad", "")
+      defer: removeDir(work)
+      let (b, logPath) = newShimBackend(work, getent = answers)
+      var message = ""
+      try:
+        withEnv("RUNQUOTA_SOCKET", rqHomeEndpoint):
+          discard b.provisionEphemeralClone(EphemeralIncusSpec(
+            name: "rqb1", shareHostRunQuota: true))
+      except GostiError as e:
+        message = e.msg
+      checkpoint(message)
+      check wanted in message
+      let lines = readFile(logPath).strip().splitLines()
+      check lines[^1] == "delete --force rqb1"
+      check lines.join("\n").find("config device add rqb1 runquota") < 0
+
+  test "a rendezvous the guest did not lay out as created fails the create":
+    for (label, getent, statOut, wanted) in [
+        ("a root-owned socket in a group guest", guestWithRunQuota,
+         "101:102 750\n0:0 600\n",
+         "/run/runquota/runquotad.sock is 0:0 600, expected 101:102 0660"),
+        ("a world-readable directory in a root-only guest", newJObject(),
+         "0:0 755\n0:0 600\n", "/run/runquota is 0:0 755, expected 0:0 0700"),
+        ("a stat that prints one line", newJObject(), "0:0 700\n",
+         "printed 1 lines, expected 2")]:
+      checkpoint(label)
+      let work = createTempDir("gosti-incus-rq-stat", "")
+      defer: removeDir(work)
+      let (b, logPath) = newShimBackend(work, getent = getent,
+        stat = %*{"code": 0, "out": statOut})
+      var message = ""
+      try:
+        withEnv("RUNQUOTA_SOCKET", rqHomeEndpoint):
+          discard b.provisionEphemeralClone(EphemeralIncusSpec(
+            name: "rqst", shareHostRunQuota: true))
+      except GostiError as e:
+        message = e.msg
+      checkpoint(message)
+      check "is not laid out as created" in message
+      check wanted in message
+      check readFile(logPath).strip().splitLines()[^1] ==
+        "delete --force rqst"
+
+  test "a guest without getent is answered from its account files":
+    let noGetent = %*{
+      "group": {"code": 127, "out": "exec: getent: not found\n"},
+      "passwd": {"code": 127, "out": "exec: getent: not found\n"}}
+    # Both entries in the files: the group's layout.
+    block:
+      let work = createTempDir("gosti-incus-rq-nogetent", "")
+      defer: removeDir(work)
+      let (b, logPath) = newShimBackend(work, getent = noGetent, files = %*{
+        "/etc/group": {"code": 0, "out": "root:x:0:\nrunquota:x:102:runner\n" &
+          "runner:x:1000:\n"},
+        "/etc/passwd": {"code": 0, "out": "root:x:0:0:root:/root:/bin/sh\n" &
+          "runquota:x:101:102::/home/runquota:/sbin/nologin\n"}})
+      withEnv("RUNQUOTA_SOCKET", rqHomeEndpoint):
+        discard b.provisionEphemeralClone(EphemeralIncusSpec(
+          name: "rqn1", shareHostRunQuota: true))
+      let lines = readFile(logPath).strip().splitLines()
+      checkpoint(lines.join("\n"))
+      check lines.lineIndex("exec rqn1 -- cat /etc/group") >= 0
+      check lines.lineIndex("exec rqn1 -- cat /etc/passwd") >= 0
+      check lines.lineIndex(expectedDir("rqn1", "101:102", "0750")) >= 0
+      check lines.lineIndex(expectedProxy("rqn1", rqHomeEndpoint,
+        "uid=101 gid=102 mode=0660")) >= 0
+    # Neither entry: the root-only layout, as before the lookup existed.
+    block:
+      let work = createTempDir("gosti-incus-rq-nogetent0", "")
+      defer: removeDir(work)
+      let (b, logPath) = newShimBackend(work, getent = noGetent, files = %*{
+        "/etc/group": {"code": 0, "out": "root:x:0:\n"},
+        "/etc/passwd": {"code": 0, "out": "root:x:0:0:root:/root:/bin/sh\n"}})
+      withEnv("RUNQUOTA_SOCKET", rqHomeEndpoint):
+        discard b.provisionEphemeralClone(EphemeralIncusSpec(
+          name: "rqn0", shareHostRunQuota: true))
+      let lines = readFile(logPath).strip().splitLines()
+      checkpoint(lines.join("\n"))
+      check lines.lineIndex("exec rqn0 -- cat /etc/group") >= 0
+      check lines.lineIndex(expectedDir("rqn0", "0:0", "0700")) >= 0
+      check lines.lineIndex(expectedProxy("rqn0", rqHomeEndpoint)) >= 0
+    # Only one entry, or a file that cannot be read: the create fails.
+    for (label, files, wanted) in [
+        ("group only", %*{"/etc/group": {"code": 0,
+          "out": "runquota:x:102:\n"}}, "would each expect a different owner"),
+        ("unreadable passwd", %*{"/etc/passwd": {"code": 1,
+          "out": "cat: can't open '/etc/passwd': Permission denied\n"}},
+          "reading /etc/passwd for runquota exited 1")]:
+      checkpoint(label)
+      let work = createTempDir("gosti-incus-rq-nogetentx", "")
+      defer: removeDir(work)
+      let (b, logPath) = newShimBackend(work, getent = noGetent, files = files)
+      var message = ""
+      try:
+        withEnv("RUNQUOTA_SOCKET", rqHomeEndpoint):
+          discard b.provisionEphemeralClone(EphemeralIncusSpec(
+            name: "rqnx", shareHostRunQuota: true))
+      except GostiError as e:
+        message = e.msg
+      checkpoint(message)
+      check wanted in message
+      let lines = readFile(logPath).strip().splitLines()
+      check lines[^1] == "delete --force rqnx"
+      check lines.join("\n").find("config device add rqnx runquota") < 0
 
 suite "host RunQuota in an Incus container: the CLI":
   test "the flags reach the spec only for run --ephemeral --backend incus":

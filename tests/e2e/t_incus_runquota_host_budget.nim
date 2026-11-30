@@ -59,6 +59,19 @@
 ## or the device forwarding to the shared endpoint instead (the group has no
 ## class).
 ##
+## A third case gives the guest what a CI runner image carries: a
+## ``runquota`` system group and account and an unprivileged ``runner`` in
+## the group, baked into a private image alias built from the test image.
+## A container made from it through gosti's create path gets a rendezvous
+## for the group (``/run/runquota`` owned by the ``runquota`` account, group
+## ``runquota``, ``0750``; the socket the same with ``0660``), and a
+## ``runquota run`` as ``runner`` -- and one as root -- holds a lease of the
+## host daemon. Falsifying mutation: the root-only layout (``0700`` /
+## ``0600``) in such a guest -- ``runner`` cannot enter the directory, and
+## both clients refuse it, since a guest with the group expects the shared
+## layout. The first case's guest has no such group, so it keeps proving
+## that root leases under the root-only layout.
+##
 ## Prerequisites, each a printed SKIP when absent (a skip is not a pass):
 ## a Linux host; Incus reachable (``GOSTI_INCUS_CMD`` as for the other incus
 ## gates); ``GOSTI_RUNQUOTA_BIN_DIR`` naming a directory with ``runquota`` and
@@ -661,3 +674,145 @@ suite "incus container builds lease from the host daemon":
     check destroyed.status == 200
     check destroyed.code == 0
     check not incus.containerExists(name)
+
+  test "a non-root guest user in the guest's runquota group leases from the host":
+    # A CI image: a `runquota` system group and account, and an unprivileged
+    # `runner` in the group (as gosti's runner recipes bake them). Built here
+    # from the test image and published as a private alias, so gosti's own
+    # create path (`provisionEphemeralClone`) is what lays out the guest
+    # rendezvous.
+    let root = createTempDir("rqgrp-", "", "/tmp")
+    defer: removeDir(root)
+    doAssert chmod(root.cstring, Mode(0o700)) == 0
+    let socket = root / "d.sock"
+    defer: stopStarted()
+    let (daemon, daemonEnv) = startPrivateDaemon(root, socket)
+    require waitForSocket(socket, daemon)
+    putEnv("RUNQUOTA_SOCKET", socket)
+    defer: delEnv("RUNQUOTA_SOCKET")
+    var statusEnv = newStringTable(modeCaseSensitive)
+    for k, v in daemonEnv: statusEnv[k] = v
+    statusEnv["RUNQUOTA_SOCKET"] = socket
+
+    block grp:
+      let source = uniqueName("grp-src")
+      let alias = uniqueName("grp-img")
+      defer:
+        if incus.containerExists(source):
+          discard incus.deleteContainer(source)
+        discard incus.runIncus(@["image", "delete", alias], timeoutSec = 60)
+      let launched = incus.runIncus(@["launch", image, source],
+                                    timeoutSec = 600)
+      if launched.exitCode != 0 and
+          ("Failed getting remote image info" in launched.stdout or
+           "unable to resolve" in launched.stdout.toLowerAscii()):
+        stopStarted()
+        skip("the image " & image & " cannot be resolved: " & launched.stdout)
+      # `check` + `break grp`, not `require`, from here on: `require` ends the
+      # test without running the `defer`s that delete what was made.
+      check launched.exitCode == 0
+      if launched.exitCode != 0: break grp
+      # Busybox (Alpine) and shadow (Debian, NixOS) spellings of the same
+      # accounts; `id` proves the membership either way.
+      let accounts = incus.runIncus(@["exec", source, "--", "sh", "-c", """
+set -e
+if command -v groupadd >/dev/null 2>&1; then
+  groupadd --system runquota
+  useradd --system --no-create-home --gid runquota \
+    --shell /usr/sbin/nologin runquota
+  useradd --create-home --shell /bin/sh runner
+  usermod -aG runquota runner
+else
+  addgroup -S runquota
+  adduser -S -D -H -G runquota -s /sbin/nologin runquota
+  adduser -D -s /bin/sh runner
+  addgroup runner runquota
+fi
+id runner
+"""], timeoutSec = 120)
+      checkpoint("accounts: " & accounts.stdout)
+      check accounts.exitCode == 0
+      check "(runquota)" in accounts.stdout
+      if accounts.exitCode != 0 or "(runquota)" notin accounts.stdout: break grp
+      let stopped = incus.runIncus(@["stop", source], timeoutSec = 300)
+      check stopped.exitCode == 0
+      if stopped.exitCode != 0: break grp
+      let published = incus.runIncus(@["publish", source, "--alias", alias],
+                                     timeoutSec = 600)
+      checkpoint("publish: " & published.stdout)
+      check published.exitCode == 0
+      if published.exitCode != 0: break grp
+      discard incus.deleteContainer(source)
+
+      var mounts = @[
+        IncusDiskMount(hostPath: binDir, guestPath: GuestBinDir, readOnly: true)]
+      var roots: seq[string] = @[]
+      for exe in ["runquota", "runquotad"]:
+        for r in storeRoots(binDir / exe):
+          if r notin roots: roots.add(r)
+      for r in roots:
+        mounts.add(IncusDiskMount(hostPath: r, guestPath: r, readOnly: true))
+
+      let grouped = newIncusBackend(baseImage = alias)
+      let name = uniqueName("grp")
+      defer:
+        if incus.containerExists(name):
+          discard incus.deleteContainer(name)
+      let vm = grouped.provisionEphemeralClone(EphemeralIncusSpec(
+        name: name, ephemeral: false, ownerToken: uniqueName("grp-owner"),
+        mounts: mounts, shareHostRunQuota: true))
+
+      # The rendezvous is the group's: the account's, 0750, and a 0660 socket.
+      proc guest(command: string): string =
+        incus.runIncus(@["exec", name, "--", "sh", "-c", command],
+                       timeoutSec = 60).stdout.strip()
+      let ids = guest("echo $(id -u runquota):$(getent group runquota | " &
+                      "cut -d: -f3)")
+      let dirStat = guest("stat -c '%u:%g %a' /run/runquota")
+      let sockStat = guest("stat -c '%u:%g %a' /run/runquota/runquotad.sock")
+      checkpoint("runquota ids " & ids & ", dir " & dirStat & ", socket " &
+        sockStat)
+      check dirStat == ids & " 750"
+      check sockStat == ids & " 660"
+      # The host side is unchanged: the forwarder is still the owner.
+      let forwarderUid = incus.runIncus(@["config", "device", "get", name,
+        "runquota", "security.uid"], timeoutSec = 30)
+      check forwarderUid.stdout.strip() == $geteuid()
+
+      # `runner` and root each hold a lease from the host daemon.
+      for user in ["runner", "root"]:
+        var argv = incus.incusCmd[1 .. ^1]
+        # `--` ends su's own options: busybox su would otherwise take the
+        # client's `--verbose` for one of its own.
+        argv.add(@["exec", name, "--", "su", "-s", "/bin/sh", "-c",
+          "exec \"$0\" \"$@\"", "--", user, GuestBinDir / "runquota", "run",
+          "--verbose",
+          "--width", "1", "--", "/bin/sh", "-c", "id -un; sleep 4"])
+        let job = startProcess(incus.incusCmd[0], args = argv,
+                               options = {poUsePath, poStdErrToStdOut})
+        started.add(job)
+        var held = false
+        let deadline = epochTime() + 20.0
+        while epochTime() < deadline and job.running() and not held:
+          let l = execProcess(binDir / "runquota", args = ["leases", "--json"],
+                              env = statusEnv, options = {})
+          try:
+            for lease in parseJson(l)["leases"]:
+              if lease["state"].getStr == "running" and
+                  lease{"foreign_pid_namespace"}.getBool(false):
+                held = true
+          except CatchableError:
+            discard
+          if not held: sleep(200)
+        let (code, output) = job.finish()
+        checkpoint(user & " job exit " & $code & ":\n" & output)
+        echo "  measured: " & user & " in a guest with a runquota group: exit=" &
+          $code & ", lease held on the host=" & $held
+        check code == 0
+        check held
+        check "lease " in output
+        check "no daemon reached" notin output
+        check output.splitLines().find(user) >= 0
+
+      grouped.stopAndCleanup(vm, deleteVm = true)
+      check not incus.containerExists(name)

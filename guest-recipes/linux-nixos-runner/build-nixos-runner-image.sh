@@ -18,7 +18,9 @@
 #     PT_INTERP/RPATH resolve natively,
 #   * stages the fork _layout (or a `nix build .#packages.default` result)
 #     under /home/<user>/actions-runner (the GARM cached-runner path),
-#   * creates an unprivileged `runner` user with passwordless sudo,
+#   * creates an unprivileged `runner` user with passwordless sudo, and a
+#     `runquota` system group and account with `runner` in the group (so jobs
+#     can lease from the host RunQuota daemon gosti forwards into the guest),
 #   * publishes the result as the `gosti-nixos-runner` alias.
 #
 # This is a SIDE alias — it never overwrites the live `gosti-linux-runner`. Once
@@ -102,13 +104,30 @@ log "importing runner nix closure (${#ROOTS[@]} roots) into $BLD:/nix/store"
 nix-store --export $(nix-store -qR "${ROOTS[@]}" | sort -u) \
   | "${INCUS[@]}" exec "$BLD" -- sh -c 'nix-store --import >/dev/null'
 
-# 3. Create the unprivileged runner user with passwordless sudo.
-log "creating '${RUNNER_USER}' user"
+# 3. Create the unprivileged runner user with passwordless sudo, and the
+#    `runquota` system group and account, with the runner user in the group.
+#    A container made with gosti's `--incus-share-host-runquota` reaches the
+#    host's RunQuota daemon through /run/runquota/runquotad.sock in the guest.
+#    A RunQuota client lets a non-root user (jobs run as '${RUNNER_USER}')
+#    connect only through the shared rendezvous: a `runquota` group the user
+#    is in, and /run/runquota owned by the `runquota` account. Seeing both,
+#    gosti makes the directory runquota:runquota 0750 and the socket 0660;
+#    without them only root could lease. Like the runner user, these are
+#    imperative entries the NixOS default `users.mutableUsers = true` keeps.
+#    The account has no home and no login shell; ids are left to the system.
+log "creating '${RUNNER_USER}' user and the runquota group"
 "${INCUS[@]}" exec "$BLD" -- sh -c "
   getent group ${RUNNER_USER} >/dev/null 2>&1 || groupadd ${RUNNER_USER} 2>/dev/null || true
   id ${RUNNER_USER} >/dev/null 2>&1 || useradd -m -s /bin/bash ${RUNNER_USER}
   echo '${RUNNER_USER} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-${RUNNER_USER} 2>/dev/null || true
   chmod 440 /etc/sudoers.d/90-${RUNNER_USER} 2>/dev/null || true
+  set -e
+  getent group runquota >/dev/null 2>&1 || groupadd --system runquota
+  nologin=\$(command -v nologin || echo /run/current-system/sw/bin/nologin)
+  getent passwd runquota >/dev/null 2>&1 || useradd --system --no-create-home \
+    --home-dir /var/empty --gid runquota --shell \"\$nologin\" runquota
+  usermod -aG runquota ${RUNNER_USER}
+  id -nG ${RUNNER_USER} | tr ' ' '\\n' | grep -qx runquota
 "
 
 # 4. Stage the runner tree (streamed; blocker-A-safe) + re-assert ownership.

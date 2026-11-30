@@ -75,7 +75,7 @@
 #   GOSTI_RUNNER_DOCKER   bake nested Docker (HR1)  (default: off; set =1)
 #   GOSTI_RUNNER_KVM      bake nested KVM (HR2)     (default: off; set =1)
 #   GOSTI_RUNNER_RECIPE_REVISION
-#                       image recipe revision property (default: linux-x64-runner-v2)
+#                       image recipe revision property (default: linux-x64-runner-v3)
 #   GOSTI_RUNNER_REPRO    bake the `repro` CLI      (default: off; set =1 only
 #                                                 under REPRO BAKE's conditions)
 #   GOSTI_REPRO_PIN       reprobuild rev to build   (default: pins/reprobuild.json
@@ -178,7 +178,7 @@ DOCKER_VERSION="${GOSTI_DOCKER_VERSION:-27.5.1}"
 # the same egress + apt seam as HR1, so GOSTI_RUNNER_DOCKER=1 GOSTI_RUNNER_KVM=1
 # bakes BOTH into one image (the `incus-nested` prod class needs both).
 KVM="${GOSTI_RUNNER_KVM:-}"
-RECIPE_REVISION="${GOSTI_RUNNER_RECIPE_REVISION:-linux-x64-runner-v2}"
+RECIPE_REVISION="${GOSTI_RUNNER_RECIPE_REVISION:-linux-x64-runner-v3}"
 # HR-REPRO (repro CLI bake): OFF by default -- see REPRO BAKE in the header for
 # why, and for the check a bundle must pass before GOSTI_RUNNER_REPRO=1 is set.
 # The pin is resolved through nixos-modules' flake.lock unless GOSTI_REPRO_PIN pins
@@ -739,13 +739,34 @@ OOMPOLICY
   systemd-analyze cat-config systemd/system.conf | grep -qx 'DefaultOOMPolicy=continue'
 "
 
-# 4. Create the unprivileged runner user with passwordless sudo.
-log "creating '${RUNNER_USER}' user with passwordless sudo"
+# 4. Create the unprivileged runner user with passwordless sudo, and the
+#    `runquota` system group and account, with the runner user in the group.
+#
+#    WHY THE RUNQUOTA GROUP AND ACCOUNT. A per-job container made with gosti's
+#    `--incus-share-host-runquota` reaches the host's RunQuota daemon through
+#    a socket gosti creates at /run/runquota/runquotad.sock in the guest. Jobs
+#    run as '${RUNNER_USER}', not root. A RunQuota client lets a non-root user
+#    connect only through the shared rendezvous: a group named `runquota` that
+#    the user is in, and a /run/runquota owned by the `runquota` account. So
+#    the image carries both, and gosti, seeing them in the guest, makes the
+#    directory runquota:runquota 0750 and the socket runquota:runquota 0660.
+#    Without them only root could lease, and a job's builds would run
+#    unbounded. The account is a system account with no home and no login
+#    shell; it owns the rendezvous and runs nothing. Ids are left to the
+#    system (gosti resolves them in each guest), so nothing here has to agree
+#    with the host. Each line is a no-op on a rebuild from a base that
+#    already has it.
+log "creating '${RUNNER_USER}' user with passwordless sudo, and the runquota group"
 "${INCUS[@]}" exec "$BLD" -- sh -c "
   set -e
   id ${RUNNER_USER} >/dev/null 2>&1 || useradd -m -s /bin/bash ${RUNNER_USER}
   echo '${RUNNER_USER} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-${RUNNER_USER}
   chmod 440 /etc/sudoers.d/90-${RUNNER_USER}
+  getent group runquota >/dev/null 2>&1 || groupadd --system runquota
+  getent passwd runquota >/dev/null 2>&1 || useradd --system --no-create-home \
+    --home-dir /nonexistent --gid runquota --shell /usr/sbin/nologin runquota
+  usermod -aG runquota ${RUNNER_USER}
+  id -nG ${RUNNER_USER} | tr ' ' '\\n' | grep -qx runquota
 "
 
 # 5. Stage the actions-runner into the image cache. The tarball is STREAMED in
