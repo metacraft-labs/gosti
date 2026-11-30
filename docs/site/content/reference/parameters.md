@@ -82,9 +82,9 @@ both).
 | Variable | Type | Default | Effect |
 | --- | --- | --- | --- |
 | `GOSTI_RUNNER_REPRO` | bool (`0` = off) | off | Bake the pinned `repro` CLI onto PATH (as the portable self-extractor) and pre-warm its extraction at bake time so per-job first-run is fast (~4 s warm vs ~50 s cold). Set `1` only under the conditions below. |
-| `GOSTI_REPRO_PIN` | git rev | resolved from nixos-modules `flake.lock` | reprobuild rev to build `repro-portable` from. Overrides the single-source-of-truth pin (e.g. to test an unlanded rev). |
+| `GOSTI_REPRO_PIN` | git rev | `pins/reprobuild.json` at the metacraft-github-actions rev nixos-modules' `flake.lock` locks | reprobuild rev to build `repro-portable` from. Overrides the organisation pin (e.g. to test an unlanded rev). |
 | `GOSTI_REPRO_BUNDLE` | path | nix-built on host | Pre-built `repro-portable` self-extractor to install, skipping the nix build. |
-| `GOSTI_NIXOS_MODULES_LOCK` | path | `../../../nixos-modules/flake.lock` (relative to the script) | The `flake.lock` whose `reprobuild` node rev pins `repro`. This is the single source of truth so the runner image and the nix fleet install byte-identical `repro`. |
+| `GOSTI_NIXOS_MODULES_LOCK` | path | `../../../nixos-modules/flake.lock` (relative to the script) | The `flake.lock` whose `metacraft-github-actions` node selects the pin set; `repro` is that set's `pins/reprobuild.json` rev, the one nixos-modules builds Reprobuild from, so the runner image and the nix fleet install byte-identical `repro`. Resolving it needs `nix` on the host. |
 
 The bake is **off by default** because every `repro-portable` up to and including
 the one reprobuild 0.2.18 shipped is broken on a host without `/nix`, in ways
