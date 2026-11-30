@@ -39,6 +39,7 @@ import ./backends/lima
 import ./backends/libvirt
 import ./backends/incus
 import ./backends/mock
+import ./vm_class_sizing
 {.pop.}
 import ./prune
 import ./ephemeral_handle
@@ -196,6 +197,19 @@ type
     incusReprobuildStoreGuestPath*: string ## ``--incus-reprobuild-store-
                                  ## guest-path <dir>`` — its in-guest mount
                                  ## point; empty ⇒ the host path.
+    incusShareHostRunQuota*: bool ## ``--incus-share-host-runquota`` —
+                                 ## trusted controller opt-in: the container's
+                                 ## builds lease from the host RunQuota daemon
+                                 ## as this process's user.
+    incusRunQuotaSession*: string ## ``--incus-runquota-session <group>`` —
+                                 ## the RunQuota session group they join;
+                                 ## empty ⇒ this process's RUNQUOTA_SESSION.
+    incusVm*: bool               ## ``--incus-vm`` — an Incus VIRTUAL
+                                 ## MACHINE (``incus init --vm``) instead of
+                                 ## a container.
+    incusRegisterHostRunQuota*: bool ## ``--incus-register-host-runquota`` —
+                                 ## VM only: hold the VM's shape on the host
+                                 ## RunQuota daemon for its life.
     kernel*: string              ## ``--kernel <path>`` — optional direct-kernel
                                  ## boot bzImage for the ephemeral clone (the
                                  ## tiny Linux golden). Omit for a disk-bootable
@@ -306,6 +320,10 @@ Subcommands:
                           a serial success marker and clean guest shutdown,
                           then remove the transient VM but preserve the disk.
   run                     One-shot revert + exec + harvest + cleanup.
+  vm-class-size           Size a VM class (vCPUs, memory per vCPU, disk,
+                          write bandwidth) from RunQuota's measurements of a
+                          project (`runquota profile` / `runquota sizing`);
+                          `gosti vm-class-size --help` for its flags.
   ephemeral-destroy       libvirt/incus: reclaim an ephemeral instance left
                           running by `run --ephemeral --keep` (destroy +
                           undefine --nvram + remove overlay/config-drive/
@@ -548,6 +566,34 @@ Common flags:
   --incus-reprobuild-store-guest-path <dir>
                                   Its in-guest mount point (default: the host
                                   path). Requires --incus-reprobuild-store.
+  --incus-share-host-runquota    Incus run --ephemeral only: after first
+                                  start, forward the guest's RunQuota
+                                  rendezvous (/run/runquota/runquotad.sock)
+                                  to the host daemon (RUNQUOTA_SOCKET, else
+                                  /run/runquota/runquotad.sock) through a
+                                  proxy device that connects as this user, so
+                                  the guest's builds lease from the host
+                                  budget in this user's share.
+  --incus-runquota-session <group>
+                                  The RunQuota session group the guest's
+                                  builds join (environment.RUNQUOTA_SESSION;
+                                  default: this process's RUNQUOTA_SESSION).
+                                  Requires --incus-share-host-runquota.
+  --incus-vm                      Incus run --ephemeral only: create a
+                                  virtual machine (incus init --vm) instead
+                                  of a container (the image must be a VM
+                                  image).
+  --incus-register-host-runquota  With --incus-vm: before first start,
+                                  register the VM's shape (--cpus vCPUs,
+                                  --memory-mb) with the host RunQuota daemon
+                                  (RUNQUOTA_SOCKET, else the provisioned
+                                  rendezvous) through `runquota vm hold`
+                                  (GOSTI_RUNQUOTA_CMD, else runquota on
+                                  PATH), and wait for the grant; the host
+                                  holds the VM's memory while it runs and
+                                  counts its vCPUs at full shape unless the
+                                  guest's RunQuota daemon links over vsock.
+                                  --incus-runquota-session names the group.
   --cpus/--memory-mb (Incus)      With run --ephemeral --backend incus, set
                                   the container's limits.cpu (a CPU count)
                                   and limits.memory (MiB) before first start.
@@ -982,6 +1028,25 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
     of "--incus-share-host-nix-store":
       result.incusShareHostNixStore = true
       inc i
+    of "--incus-share-host-runquota":
+      result.incusShareHostRunQuota = true
+      inc i
+    of "--incus-vm":
+      result.incusVm = true
+      inc i
+    of "--incus-register-host-runquota":
+      result.incusRegisterHostRunQuota = true
+      inc i
+    of "--incus-runquota-session":
+      inc i
+      if i >= args.len or args[i].len == 0:
+        raise newException(ValueError,
+          "--incus-runquota-session requires a group name")
+      let problem = runquotaSessionProblem(args[i])
+      if problem.len > 0:
+        raise newException(ValueError, "--incus-runquota-session: " & problem)
+      result.incusRunQuotaSession = args[i]
+      inc i
     of "--incus-reprobuild-store":
       inc i
       if i >= args.len:
@@ -1234,13 +1299,30 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
   if result.incusSecurityNesting or result.incusNestedKvm or
       result.incusProfiles.len > 0 or result.incusShareHostNixStore or
       result.incusReprobuildStore.len > 0 or
-      result.incusReprobuildStoreGuestPath.len > 0:
+      result.incusReprobuildStoreGuestPath.len > 0 or
+      result.incusShareHostRunQuota or result.incusRunQuotaSession.len > 0 or
+      result.incusVm or result.incusRegisterHostRunQuota:
     if result.subcommand != "run" or not result.ephemeral or
        result.backend.toLowerAscii() != $biIncus:
       raise newException(ValueError,
         "--incus-security-nesting/--incus-nested-kvm/--incus-profile/" &
-        "--incus-share-host-nix-store/--incus-reprobuild-store* require " &
+        "--incus-share-host-nix-store/--incus-reprobuild-store*/" &
+        "--incus-share-host-runquota/--incus-runquota-session/" &
+        "--incus-vm/--incus-register-host-runquota require " &
         "run --ephemeral --backend incus")
+  if result.incusRunQuotaSession.len > 0 and
+      not result.incusShareHostRunQuota and
+      not result.incusRegisterHostRunQuota:
+    raise newException(ValueError,
+      "--incus-runquota-session requires --incus-share-host-runquota or " &
+      "--incus-register-host-runquota")
+  if result.incusRegisterHostRunQuota and not result.incusVm:
+    raise newException(ValueError,
+      "--incus-register-host-runquota requires --incus-vm")
+  if result.incusShareHostRunQuota and result.incusVm:
+    raise newException(ValueError,
+      "--incus-share-host-runquota is for containers; a VM is registered " &
+      "with --incus-register-host-runquota")
   if result.incusReprobuildStoreGuestPath.len > 0 and
       result.incusReprobuildStore.len == 0:
     raise newException(ValueError,
@@ -1781,7 +1863,11 @@ proc cmdRunEphemeralIncus(opts: CliOpts): int =
     nestedKvm: opts.incusNestedKvm,
     shareHostNixStore: opts.incusShareHostNixStore,
     reprobuildStore: opts.incusReprobuildStore,
-    reprobuildStoreGuestPath: opts.incusReprobuildStoreGuestPath)
+    reprobuildStoreGuestPath: opts.incusReprobuildStoreGuestPath,
+    shareHostRunQuota: opts.incusShareHostRunQuota,
+    runquotaSession: opts.incusRunQuotaSession,
+    virtualMachine: opts.incusVm,
+    registerWithHostRunQuota: opts.incusRegisterHostRunQuota)
   logEvent(opts.logFormat, "info", "ephemeral container: launch",
            {"backend": $biIncus, "name": opts.baseline,
             "base": (if opts.baseImage.len > 0: opts.baseImage else: ib.baseImage)})
@@ -3593,6 +3679,11 @@ proc runCli*(args: seq[string]): int =
     tokenOpts.authToken = scan.authToken
     tokenOpts.authTokenFile = scan.authTokenFile
     return runRemote(scan.remote, tokenOpts, scan.forwarded)
+
+  # `vm-class-size` reads RunQuota's figures and boots nothing: its flags
+  # are its own, not the VM lifecycle's.
+  if args.len > 0 and args[0] == "vm-class-size":
+    return runVmClassSize(args[1 .. ^1])
 
   var opts: CliOpts
   try:

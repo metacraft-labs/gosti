@@ -54,6 +54,7 @@ import std/[json, options, os, osproc, streams, strtabs,
 import ../types
 import ../auto
 import ../ephemeral_inventory
+import ../runquota_vm
 
 # ---------------------------------------------------------------------------
 # Backend type.
@@ -177,6 +178,50 @@ type
       ## GOSTI2 (crud create_vm --mount): host directories attached as
       ## ``disk`` devices (``gosti-mount-<i>``) before the first start.
       ## Non-empty selects the pre-start path.
+    shareHostRunQuota*: bool
+      ## Operator-controlled: give the container the HOST's RunQuota daemon,
+      ## so builds in it lease CPU and memory from the host budget instead of
+      ## running unbounded or under a daemon of their own. After the first
+      ## start, the fixed ``proxy`` device ``runquota`` listens in the guest
+      ## at the standard rendezvous (``/run/runquota/runquotad.sock``, in a
+      ## root-only ``0700`` directory) and forwards each connection to the
+      ## host endpoint (``RUNQUOTA_SOCKET`` of THIS process when set, else
+      ## the provisioned ``/run/runquota/runquotad.sock``). The proxy
+      ## connects as this process's uid, so the host daemon reads the
+      ## container's builds as the container's owner -- whoever ran gosti --
+      ## and admits them in that owner's share; neither the uid nor the host
+      ## endpoint is caller-selectable. See ``runquotaProxyDeviceArgs``.
+    runquotaSession*: string
+      ## The RunQuota session group the container's builds join, written to
+      ## the container's ``environment.RUNQUOTA_SESSION`` before the first
+      ## start. Empty ⇒ this process's own ``RUNQUOTA_SESSION`` (the agent
+      ## session or CI job that asked for the container), and none when that
+      ## is unset too. Requires ``shareHostRunQuota`` or
+      ## ``registerWithHostRunQuota`` (for a VM, the group its registration
+      ## is held in). A group name only ranks work within its owner's share,
+      ## so choosing one grants nothing.
+    virtualMachine*: bool
+      ## Create an Incus VIRTUAL MACHINE (``incus init --vm``) instead of a
+      ## container. The image must be a VM image; exec and file transfer go
+      ## through the Incus agent, as for containers.
+    registerWithHostRunQuota*: bool
+      ## VM only, operator-controlled: register the VM with the HOST's
+      ## RunQuota daemon (``RUNQUOTA_SOCKET`` of this process, else the
+      ## provisioned rendezvous) for its whole life. Before the first start a
+      ## holder (``runquota vm hold``) registers the VM's shape --
+      ## ``limits.cpu`` vCPUs and ``limits.memory``, both required -- and the
+      ## create waits until the host grants it; after the start it reports
+      ## the VM's process and vsock CID, and it releases the registration
+      ## when that process exits (teardown). The host holds the VM's memory
+      ## the whole time, and charges its vCPUs at their full count unless a
+      ## RunQuota daemon in the guest links to it over vsock, in which case
+      ## at what the guest's own leases hold. See ``runquota_vm``.
+    runquotaCommand*: seq[string]
+      ## The RunQuota client the holder runs; empty ⇒ ``GOSTI_RUNQUOTA_CMD``,
+      ## else ``runquota`` on ``PATH``.
+    runquotaWaitSec*: int
+      ## How long the create waits for the host to grant the VM's shape;
+      ## 0 ⇒ ``DefaultRunQuotaVmWaitSec``.
 
   IncusDiskMount* = object
     ## One host→guest bind share (an incus ``disk`` device).
@@ -764,12 +809,29 @@ const
     ## unprivileged process can name a holder it could never find itself:
     ## finding one means reading every namespace's mount table as root.
     ## Overridable with ``GOSTI_INCUS_BUSY_DATASET_REPORT``.
+  BusyReportMaxAgeSec* = 600
+    ## How old the guard's report may be and still be trusted to say a pin is
+    ## ``locked``. The guard runs every 2 minutes; a report older than five of
+    ## its intervals means the guard has stopped, and a holder it named may
+    ## have exited since. A stale report never makes a teardown fail fast; it
+    ## still names the holder when the retry budget runs out.
+
+proc describeBusyPin(pin: JsonNode): string =
+  result = pin{"namespace"}.getStr() & " (" & pin{"kind"}.getStr()
+  if pin.hasKey("pid"):
+    result.add(": pid " & $pin{"pid"}.getInt() & " " & pin{"comm"}.getStr() &
+      ", uid " & $pin{"uid"}.getInt() & ", unit " & pin{"unit"}.getStr() &
+      ", age " & $pin{"age_seconds"}.getInt() & "s")
+  result.add(")")
+
+proc busyReportPath(): string =
+  getEnv("GOSTI_INCUS_BUSY_DATASET_REPORT", DefaultBusyDatasetReport)
 
 proc busyDatasetHolders*(name: string): string =
   ## One line naming what pins container ``name``'s dataset, from the guard's
   ## report; "" when the host runs no guard, the report is unreadable, or it
   ## lists no holder for ``name``. Never raises: this only enriches an error.
-  let path = getEnv("GOSTI_INCUS_BUSY_DATASET_REPORT", DefaultBusyDatasetReport)
+  let path = busyReportPath()
   if path.len == 0 or not fileExists(path):
     return ""
   try:
@@ -778,17 +840,47 @@ proc busyDatasetHolders*(name: string): string =
     for pin in report{"pins"}.getElems():
       if pin{"container"}.getStr() != name:
         continue
-      var who = pin{"namespace"}.getStr() & " (" & pin{"kind"}.getStr()
-      if pin.hasKey("pid"):
-        who.add(": pid " & $pin{"pid"}.getInt() & " " & pin{"comm"}.getStr() &
-          ", uid " & $pin{"uid"}.getInt() & ", unit " & pin{"unit"}.getStr() &
-          ", age " & $pin{"age_seconds"}.getInt() & "s")
-      who.add(")")
-      parts.add(who)
+      parts.add(describeBusyPin(pin))
     if parts.len == 0:
       return ""
     let age = int(epochTime()) - report{"generated"}.getInt()
     result = "held by mount namespace " & parts.join("; ") &
+      " per " & path & " (" & $age & "s old)"
+  except CatchableError:
+    result = ""
+
+proc lockedDatasetHolders*(name: string): string =
+  ## Non-empty only when retrying the delete of ``name`` cannot help: the
+  ## guard's report is fresh (``BusyReportMaxAgeSec``) and from a successful
+  ## run, lists at least one pin for ``name``, and gives EVERY such pin
+  ## ``release: "locked"``. A locked copy is one the guard tried to detach and
+  ## the kernel refused (EINVAL: the mount is locked into a less privileged
+  ## user namespace), so only the holding process's exit frees the dataset.
+  ##
+  ## Any other reason (``in_use``, ``error``, ``report_only``), a missing
+  ## ``release`` field (a guard older than infra #2396), a mix of locked and
+  ## other pins, or no usable report at all returns "", and the caller keeps
+  ## retrying as before. Never raises.
+  let path = busyReportPath()
+  if path.len == 0 or not fileExists(path):
+    return ""
+  try:
+    let report = parseFile(path)
+    if not report{"success"}.getBool(false):
+      return ""
+    let age = int(epochTime()) - report{"generated"}.getInt()
+    if age < 0 or age > BusyReportMaxAgeSec:
+      return ""
+    var parts: seq[string]
+    for pin in report{"pins"}.getElems():
+      if pin{"container"}.getStr() != name:
+        continue
+      if pin{"release"}.getStr() != "locked":
+        return ""
+      parts.add(describeBusyPin(pin))
+    if parts.len == 0:
+      return ""
+    result = "held by locked mount namespace " & parts.join("; ") &
       " per " & path & " (" & $age & "s old)"
   except CatchableError:
     result = ""
@@ -876,6 +968,22 @@ proc destroyContainerVerified*(b: IncusBackend, name: string;
     lastOutput = (r.stdout & r.stderr).strip()
     if r.exitCode == 0 and not b.containerPresent(name):
       return
+    # A dataset pinned only by LOCKED mount copies stays busy until the
+    # processes holding them exit, which can be days (2026-11-16..18: three
+    # leaked sandboxes pinned garm-* datasets on two hosts until they were
+    # ended by hand). Retrying cannot win, so fail now and say what to end.
+    # GARM retries the failed delete with its own backoff.
+    if "dataset is busy" in lastOutput.toLowerAscii():
+      let locked = lockedDatasetHolders(name)
+      if locked.len > 0:
+        stderr.writeLine("[gosti] incus delete " & name & " attempt " &
+          $attempt & " failed: dataset is busy and every holder is locked; " &
+          "not retrying")
+        raise newGostiError($b.id, lpCleanup,
+          "incus delete " & name & " cannot complete: its dataset is busy " &
+          "and every holder is a locked mount copy, " & locked & ". This " &
+          "will not clear until that holder ends; not retrying (gave up " &
+          "after " & $attempt & " attempt(s); last output: " & lastOutput & ")")
     let transient = isTransientIncusDeleteError(lastOutput) or r.exitCode == -1
     # Record WHICH shape was used. An operator reading
     # `docs/CI-Runner-Fleet-Status.md`'s H7 section needs to tell at a glance
@@ -1222,6 +1330,215 @@ proc attachSharedStores(b: IncusBackend, name: string,
         " -> " & d.mount.guestPath & ", readonly=" & $d.mount.readOnly &
         ") failed (exit " & $r.exitCode & "): " & r.stdout)
 
+# ---------------------------------------------------------------------------
+# The host RunQuota daemon inside a container (``shareHostRunQuota``).
+#
+# WHY A PROXY DEVICE AND NOT A BIND MOUNT. A provisioned host's rendezvous
+# directory is ``0750 runquota:runquota``: the kernel admits members of the
+# ``runquota`` group and nobody else. An unprivileged container's processes
+# are host uids from the container's idmap (guest root is host uid 1000000 on
+# a stock idmap), in no host group, so a bind-mounted socket or directory is
+# one they cannot ``connect(2)`` to. Granting them the group would need a
+# host idmap entry for it, which is host configuration, not a per-container
+# choice. An Incus ``proxy`` device instead runs a forwarder (``forkproxy``)
+# ON THE HOST that drops to ``security.uid`` / ``security.gid`` and holds
+# exactly those credentials with no supplementary groups, and listens INSIDE
+# the guest. So:
+#
+# * reachability: the forwarder connects as the container's OWNER (this
+#   process's uid) with the rendezvous directory's group when the owner is a
+#   member of it (``runquotaProxyGid``), so it reaches the host socket exactly
+#   when the owner could;
+# * attribution: the host daemon reads SO_PEERCRED from the forwarder, so
+#   every build in the container is the owner's -- in the owner's share
+#   between users, and able to join the owner's session groups -- and never
+#   some host-mapped uid no account has, nor root;
+# * no escalation: the uid is this process's own and the gid one it already
+#   holds, so the container can reach nothing its owner could not.
+#
+# The device is added AFTER the first start: a guest init that mounts a
+# fresh tmpfs on ``/run`` would otherwise hide a listener created before it.
+# Per-job containers are never restarted; one that is restarted gets its
+# listener back from Incus but may have it hidden the same way.
+# ---------------------------------------------------------------------------
+
+const
+  IncusRunQuotaDevice* = "runquota"
+    ## The fixed name of the ``proxy`` device that carries the rendezvous.
+  IncusRunQuotaGuestDir* = "/run/runquota"
+  IncusRunQuotaGuestSocket* = "/run/runquota/runquotad.sock"
+    ## The standard Linux rendezvous, so a client in the guest finds the
+    ## daemon with no configuration (RunQuota's endpoint discovery).
+  DefaultRunQuotaHostEndpoint* = "/run/runquota/runquotad.sock"
+    ## The provisioned host rendezvous, used unless ``RUNQUOTA_SOCKET`` is set
+    ## in this process's environment.
+  IncusRunQuotaSessionKey* = "environment.RUNQUOTA_SESSION"
+  RunQuotaSessionMaxBytes* = 128
+    ## RunQuota's limit on a session group name.
+
+proc hostRunQuotaEndpoint*(): string =
+  ## The host endpoint the proxy forwards to: what a RunQuota client in this
+  ## process would use (``RUNQUOTA_SOCKET``, else the provisioned path).
+  let fromEnv = getEnv("RUNQUOTA_SOCKET")
+  if fromEnv.len > 0: fromEnv else: DefaultRunQuotaHostEndpoint
+
+proc runquotaSessionProblem*(name: string): string =
+  ## Why ``name`` cannot be a RunQuota session group, or "" when it can. The
+  ## same rule RunQuota's client applies to ``RUNQUOTA_SESSION``: at most
+  ## 128 bytes and no control characters (an empty name means "no group").
+  if name.len > RunQuotaSessionMaxBytes:
+    return "a RunQuota session group is at most " & $RunQuotaSessionMaxBytes &
+      " bytes, got " & $name.len
+  for c in name:
+    if ord(c) < 32 or ord(c) == 127:
+      return "a RunQuota session group must not contain control characters"
+  ""
+
+proc effectiveRunQuotaSession*(spec: EphemeralIncusSpec): string =
+  ## The group the container's builds join: the spec's, else this process's
+  ## own ``RUNQUOTA_SESSION``.
+  if spec.runquotaSession.len > 0: spec.runquotaSession
+  else: getEnv("RUNQUOTA_SESSION")
+
+proc runquotaProxyGid*(endpointDirGid, egid: int64;
+                       groups: openArray[int64]): int64 =
+  ## The gid the forwarder connects with. It holds no supplementary groups,
+  ## so the one gid must be the one that opens the rendezvous: the endpoint
+  ## directory's group when this process is a member of it (a provisioned
+  ## host: ``runquota``), else this process's effective gid. Never a group
+  ## this process does not already hold.
+  if endpointDirGid >= 0 and (endpointDirGid == egid or endpointDirGid in groups):
+    endpointDirGid
+  else:
+    egid
+
+proc runquotaProxyDeviceArgs*(container, hostEndpoint: string;
+                              uid, gid: int64): seq[string] =
+  ## ``incus config device add`` for the rendezvous proxy. ``bind=container``
+  ## puts the LISTENER in the guest; the guest socket is root's, mode
+  ## ``0600``, inside the ``0700`` directory gosti creates, which is what a
+  ## RunQuota client running as guest root accepts with no ``runquota``
+  ## account in the guest (its single-user rendezvous policy).
+  ## https://linuxcontainers.org/incus/docs/main/reference/devices_proxy/
+  @["config", "device", "add", container, IncusRunQuotaDevice, "proxy",
+    "connect=unix:" & hostEndpoint,
+    "listen=unix:" & IncusRunQuotaGuestSocket,
+    "bind=container", "uid=0", "gid=0", "mode=0600",
+    "security.uid=" & $uid, "security.gid=" & $gid]
+
+when defined(posix):
+  from std/posix import Stat, Gid, stat, geteuid, getegid, getgroups
+
+  proc callerGroups(): seq[int64] =
+    var buffer: array[0 .. 255, Gid]
+    let count = getgroups(cint(buffer.len), addr buffer)
+    for i in 0 ..< max(0, int(count)):
+      result.add(int64(buffer[i]))
+
+  proc endpointDirGid(hostEndpoint: string): int64 =
+    var info: Stat
+    if stat(parentDir(hostEndpoint).cstring, info) == 0:
+      int64(info.st_gid)
+    else:
+      -1
+
+  proc hostRunQuotaCredentials*(hostEndpoint: string): tuple[uid, gid: int64] =
+    ## The forwarder's credentials: this process's effective uid, and
+    ## ``runquotaProxyGid`` for the endpoint.
+    (int64(geteuid()),
+     runquotaProxyGid(endpointDirGid(hostEndpoint), int64(getegid()),
+                      callerGroups()))
+else:
+  proc hostRunQuotaCredentials*(hostEndpoint: string): tuple[uid, gid: int64] =
+    raise newException(ValueError,
+      "sharing the host RunQuota daemon needs a POSIX host")
+
+proc vmShapeFromSpec*(spec: EphemeralIncusSpec;
+                      cpuMilli: var uint32; memoryBytes: var uint64): string =
+  ## The VM shape a host registration holds: ``limits.cpu`` (a vCPU count)
+  ## and ``limits.memory``. "" when both parse, else why not.
+  if not spec.config.hasKey(IncusLimitsCpuKey) or
+      not spec.config.hasKey(IncusLimitsMemoryKey):
+    return "registering a VM with the host RunQuota daemon needs its shape: " &
+      "set " & IncusLimitsCpuKey & " and " & IncusLimitsMemoryKey &
+      " (--cpus and --memory-mb)"
+  try:
+    let cpus = parseUInt(spec.config[IncusLimitsCpuKey].strip())
+    if cpus == 0 or cpus > 4096:
+      return IncusLimitsCpuKey & " must be a vCPU count, got '" &
+        spec.config[IncusLimitsCpuKey] & "'"
+    cpuMilli = uint32(cpus) * 1000'u32
+  except ValueError:
+    return IncusLimitsCpuKey & " must be a vCPU count to register a VM " &
+      "(a CPU set or allowance has no shape), got '" &
+      spec.config[IncusLimitsCpuKey] & "'"
+  try:
+    memoryBytes = parseMemoryBytes(spec.config[IncusLimitsMemoryKey])
+  except ValueError as e:
+    return IncusLimitsMemoryKey & ": " & e.msg
+  if memoryBytes == 0'u64:
+    return IncusLimitsMemoryKey & " must be non-zero"
+  ""
+
+proc runquotaSpecProblem*(spec: EphemeralIncusSpec): string =
+  ## Why the RunQuota part of ``spec`` cannot be honoured, or "".
+  if spec.runquotaSession.len > 0 and not spec.shareHostRunQuota and
+      not spec.registerWithHostRunQuota:
+    return "runquotaSession is set without shareHostRunQuota or " &
+      "registerWithHostRunQuota"
+  if spec.registerWithHostRunQuota:
+    if not spec.virtualMachine:
+      return "registerWithHostRunQuota is for VMs (a container's builds " &
+        "lease from the host directly: shareHostRunQuota)"
+    var cpu: uint32
+    var memory: uint64
+    let shape = vmShapeFromSpec(spec, cpu, memory)
+    if shape.len > 0:
+      return shape
+    return runquotaSessionProblem(effectiveRunQuotaSession(spec))
+  if spec.shareHostRunQuota and spec.virtualMachine:
+    return "shareHostRunQuota forwards a socket into a container; a VM is " &
+      "registered instead (registerWithHostRunQuota)"
+  if not spec.shareHostRunQuota:
+    return ""
+  let endpoint = hostRunQuotaEndpoint()
+  if not endpoint.isAbsolute or '\0' in endpoint:
+    return "the host RunQuota endpoint '" & endpoint &
+      "' (RUNQUOTA_SOCKET) is not an absolute path"
+  runquotaSessionProblem(effectiveRunQuotaSession(spec))
+
+proc attachHostRunQuota(b: IncusBackend, name: string) =
+  ## After the first start: create the guest rendezvous directory, add the
+  ## proxy device, and prove its listener is there. A guest that already has
+  ## something at the rendezvous (a daemon of its own) fails the add, and
+  ## the create with it: a container whose builds would lease elsewhere is
+  ## exactly what this capability exists to prevent.
+  b.awaitExecReady(name, "the RunQuota rendezvous")
+  let dir = b.runIncus(@["exec", name, "--", "sh", "-c",
+    "mkdir -p \"$1\" && chown 0:0 \"$1\" && chmod 0700 \"$1\"",
+    "gosti-runquota-dir", IncusRunQuotaGuestDir], timeoutSec = 60)
+  if dir.exitCode != 0:
+    raise newGostiError($b.id, lpStartup,
+      "creating " & IncusRunQuotaGuestDir & " in " & name & " failed (exit " &
+      $dir.exitCode & "): " & dir.stdout)
+  let endpoint = hostRunQuotaEndpoint()
+  let creds = hostRunQuotaCredentials(endpoint)
+  let add = b.runIncus(runquotaProxyDeviceArgs(name, endpoint, creds.uid,
+                                               creds.gid),
+                       timeoutSec = incusConfigTimeoutSec())
+  if add.exitCode != 0:
+    raise newGostiError($b.id, lpStartup,
+      "incus config device add " & IncusRunQuotaDevice & " (" & endpoint &
+      " -> " & IncusRunQuotaGuestSocket & ") failed (exit " &
+      $add.exitCode & "): " & add.stdout)
+  let probe = b.runIncus(@["exec", name, "--", "test", "-S",
+                           IncusRunQuotaGuestSocket], timeoutSec = 60)
+  if probe.exitCode != 0:
+    raise newGostiError($b.id, lpStartup,
+      "the RunQuota rendezvous " & IncusRunQuotaGuestSocket & " is not a " &
+      "socket in " & name & " after the proxy device was added (exit " &
+      $probe.exitCode & ")")
+
 proc resolveHostNixBinDir*(client: string): string =
   ## Resolve the host Nix client into the ``/nix/store`` directory that holds
   ## it. A shared-store guest reaches the host's tools only through the
@@ -1360,6 +1677,55 @@ proc attachDiskMounts(b: IncusBackend, name: string,
         " (" & m.hostPath & " -> " & m.guestPath & ") failed (exit " &
         $r.exitCode & "): " & r.stdout)
 
+proc vmProcessAndCid*(b: IncusBackend, name: string): tuple[pid: int, cid: uint32] =
+  ## A running Incus VM's host process (the QEMU that runs it) and its
+  ## vsock CID (``volatile.vsock_id``, assigned at start).
+  let state = b.runIncus(@["query", "/1.0/instances/" & name & "/state"],
+                         timeoutSec = 30)
+  if state.exitCode != 0:
+    raise newGostiError($b.id, lpStartup,
+      "incus query " & name & " state failed (exit " & $state.exitCode &
+      "): " & state.stdout)
+  try:
+    result.pid = parseJson(state.stdout){"pid"}.getInt()
+  except CatchableError as e:
+    raise newGostiError($b.id, lpStartup,
+      "incus query " & name & " state: no pid: " & e.msg)
+  let cid = b.runIncus(@["config", "get", name, "volatile.vsock_id"],
+                       timeoutSec = 30)
+  if cid.exitCode == 0 and cid.stdout.strip().len > 0:
+    try:
+      result.cid = uint32(parseUInt(cid.stdout.strip()))
+    except ValueError:
+      result.cid = 0'u32
+  if result.pid <= 0:
+    raise newGostiError($b.id, lpStartup,
+      "incus reports no process for VM " & name)
+
+const IncusVmProcessProbeScript* =
+  "name=$1; shift; " &
+  "out=$(\"$@\" list \"^${name}\\$\" -c sp --format csv) || exit 1; " &
+  "[ -n \"$out\" ] || exit 0; " &
+  "case $out in RUNNING,*) p=${out#*,}; echo \"${p:-0}\" ;; *) echo 0 ;; esac"
+  ## The probe a VM's RunQuota holder runs after the VM's process exits
+  ## (``runquota vm hold --restart-grace``): the VM's QEMU pid while it runs,
+  ## ``0`` while it exists but does not run (an Incus guest reboot stops the
+  ## VM for a few seconds and starts a new QEMU), and nothing once it is
+  ## gone. The name and the Incus command are positional arguments, never
+  ## interpolated into the script.
+
+proc vmRestartProbe*(b: IncusBackend, name: string): seq[string] =
+  result = @["sh", "-c", IncusVmProcessProbeScript, "sh", name]
+  result.add(b.incusCmd)
+
+proc reportVmToHolder(b: IncusBackend, name: string;
+                      holder: var RunQuotaVmHolder) =
+  let (pid, cid) = b.vmProcessAndCid(name)
+  try:
+    holder.reportVmStarted(pid, cid)
+  except RunQuotaVmError as e:
+    raise newGostiError($b.id, lpStartup, e.msg)
+
 proc provisionEphemeralClone*(b: IncusBackend,
                               spec: EphemeralIncusSpec): VmHandle =
   ## Materialise ONE fresh per-job container from the base image.
@@ -1411,6 +1777,14 @@ proc provisionEphemeralClone*(b: IncusBackend,
     raise (ref InvalidSpecError)(backend: $b.id, phase: lpProvisioning,
       msg: "provisionEphemeralClone: reprobuildStoreGuestPath is set " &
         "without reprobuildStore")
+  let runquotaProblem = runquotaSpecProblem(spec)
+  if runquotaProblem.len > 0:
+    raise (ref InvalidSpecError)(backend: $b.id, phase: lpProvisioning,
+      msg: "provisionEphemeralClone: " & runquotaProblem)
+  let runquotaSession =
+    if spec.shareHostRunQuota or spec.registerWithHostRunQuota:
+      effectiveRunQuotaSession(spec)
+    else: ""
   # Resolved before anything is created, so a host whose Nix client cannot be
   # shared fails the create without leaving a half-built container.
   let nixBinDir =
@@ -1424,9 +1798,12 @@ proc provisionEphemeralClone*(b: IncusBackend,
   let needsPreStartCapabilities =
     spec.securityNesting or spec.nestedKvm or spec.hasResourceLimits or
     spec.cloudInitUserData.len > 0 or spec.mounts.len > 0 or
-    spec.hasSharedStores
+    spec.hasSharedStores or spec.shareHostRunQuota or
+    spec.registerWithHostRunQuota
   var launchArgs = @[
     (if needsPreStartCapabilities: "init" else: "launch"), base, spec.name]
+  if spec.virtualMachine:
+    launchArgs.add("--vm")
   if spec.ephemeral:
     launchArgs.add("--ephemeral")
   if spec.ownerToken.len > 0:
@@ -1442,6 +1819,8 @@ proc provisionEphemeralClone*(b: IncusBackend,
   let createSlot = acquireCreateSlot(base, incusCreateConcurrency(),
                                      incusInitTimeoutSec())
   defer: releaseCreateSlot(createSlot)
+  var holder: RunQuotaVmHolder
+  var holding = false
   let launchRes = b.runIncus(launchArgs, timeoutSec = incusInitTimeoutSec())
   if launchRes.exitCode != 0:
     # Best-effort teardown of any half-built container.
@@ -1460,22 +1839,57 @@ proc provisionEphemeralClone*(b: IncusBackend,
         b.applyCloudInitUserData(spec.name, base, spec.cloudInitUserData)
       b.attachDiskMounts(spec.name, spec.mounts)
       b.attachSharedStores(spec.name, spec)
+      # Before the first start, so the guest's init and every later
+      # ``incus exec`` carry the group (a systemd service in the guest does
+      # not inherit ``environment.*``; see the per-backend notes).
+      if runquotaSession.len > 0:
+        b.setRequiredConfig(spec.name, IncusRunQuotaSessionKey,
+                            runquotaSession)
+      # THE HOST GRANTS THE VM'S SHAPE BEFORE IT BOOTS: a VM whose memory
+      # the host does not have does not start.
+      if spec.registerWithHostRunQuota:
+        var cpuMilli: uint32
+        var memoryBytes: uint64
+        discard vmShapeFromSpec(spec, cpuMilli, memoryBytes)
+        try:
+          holder = startVmHolder(runquotaVmCommand(spec.runquotaCommand),
+            spec.name, cpuMilli, memoryBytes, runquotaSession,
+            if spec.runquotaWaitSec > 0: spec.runquotaWaitSec
+            else: DefaultRunQuotaVmWaitSec,
+            b.vmRestartProbe(spec.name))
+        except RunQuotaVmError as e:
+          raise newGostiError($b.id, lpProvisioning, e.msg)
+        holding = true
       let startRes = b.runIncus(@["start", spec.name],
                                 timeoutSec = incusStartTimeoutSec())
       if startRes.exitCode != 0:
         raise newGostiError($b.id, lpStartup,
           "incus start " & spec.name & " failed (exit " &
           $startRes.exitCode & "): " & startRes.stdout)
+      if holding:
+        b.reportVmToHolder(spec.name, holder)
       if spec.nestedKvm:
         b.convergeNestedKvmAccess(spec.name)
       if spec.shareHostNixStore:
         b.installSharedNixClient(spec.name, nixBinDir)
+      if spec.shareHostRunQuota:
+        b.attachHostRunQuota(spec.name)
   except CatchableError as e:
     discard b.deleteContainer(spec.name)
+    if holding:
+      if holder.started:
+        # The VM ran: deleting it ends its process, and the holder releases.
+        discard reapVmHolder(spec.name)
+      else:
+        holder.abandonVmHolder()
     raise e
 
   var extra = initTable[string, string]()
   extra["container"] = spec.name
+  if spec.virtualMachine:
+    extra["virtualMachine"] = "true"
+  if holding:
+    extra["runquotaLease"] = $holder.leaseId
   extra["ephemeral"] = "true"
   extra["baseImage"] = base
   extra["storagePool"] = b.storagePool
@@ -1842,6 +2256,10 @@ method stopAndCleanup*(b: IncusBackend, vm: VmHandle, deleteVm: bool = true) =
         discard b.runIncus(@["stop", "--force", vm.name], timeoutSec = 60)
     except CatchableError:
       discard
+    # A VM registered with the host RunQuota daemon: its holder releases the
+    # registration when the VM's process ends, and is reaped here. Stopping
+    # (not deleting) ends the process too.
+    discard reapVmHolder(vm.name)
   else:
     discard
 

@@ -81,16 +81,35 @@ both).
 
 | Variable | Type | Default | Effect |
 | --- | --- | --- | --- |
-| `GOSTI_RUNNER_REPRO` | bool (`0` = off) | on | Bake the pinned `repro` CLI onto PATH (as the portable self-extractor) and pre-warm its extraction at bake time so per-job first-run is fast (~4 s warm vs ~50 s cold). Set `0` to reproduce the pre-repro image byte-for-byte. |
+| `GOSTI_RUNNER_REPRO` | bool (`0` = off) | off | Bake the pinned `repro` CLI onto PATH (as the portable self-extractor) and pre-warm its extraction at bake time so per-job first-run is fast (~4 s warm vs ~50 s cold). Set `1` only under the conditions below. |
 | `GOSTI_REPRO_PIN` | git rev | resolved from nixos-modules `flake.lock` | reprobuild rev to build `repro-portable` from. Overrides the single-source-of-truth pin (e.g. to test an unlanded rev). |
 | `GOSTI_REPRO_BUNDLE` | path | nix-built on host | Pre-built `repro-portable` self-extractor to install, skipping the nix build. |
 | `GOSTI_NIXOS_MODULES_LOCK` | path | `../../../nixos-modules/flake.lock` (relative to the script) | The `flake.lock` whose `reprobuild` node rev pins `repro`. This is the single source of truth so the runner image and the nix fleet install byte-identical `repro`. |
 
-Note for out-of-tree consumers: the default `GOSTI_NIXOS_MODULES_LOCK` path
-assumes the sibling-checkout workspace layout. When the recipe is invoked from a
-context without that sibling (e.g. an isolated Nix-store source), either set
-`GOSTI_NIXOS_MODULES_LOCK` to a real path, set `GOSTI_REPRO_PIN` explicitly, or set
-`GOSTI_RUNNER_REPRO=0` to skip the bake — otherwise the build aborts.
+The bake is **off by default** because every `repro-portable` up to and including
+the one reprobuild 0.2.18 shipped is broken on a host without `/nix`, in ways
+`repro --version` and `repro hooks protocol` do not reveal: its `nix-user-chroot`
+mirrored only a fixed list of host directories (no `/bin`, so every `/bin/sh`
+that `repro` spawns fails with `ENOENT` and the managed git hooks break), started
+`repro` in `/` instead of the caller's directory, and emptied `PATH`. Set
+`GOSTI_RUNNER_REPRO=1` only with a bundle built from a reprobuild revision whose
+`checks.x86_64-linux.repro-portable-host-root` passes:
+
+```sh
+nix build "github:metacraft-labs/reprobuild/<rev>#checks.x86_64-linux.repro-portable-host-root"
+```
+
+That check runs the bundle on a host root with no `/nix` and requires `/bin/sh`,
+the caller's working directory, and a real `repro hooks ensure` + `git checkout`
+round trip, with the stock bundle as its negative control. A revision that has no
+such check does not carry the fix. The same applies to a `GOSTI_REPRO_BUNDLE`
+supplied by path: build it from such a revision.
+
+Note for out-of-tree consumers that enable the bake: the default
+`GOSTI_NIXOS_MODULES_LOCK` path assumes the sibling-checkout workspace layout.
+When the recipe is invoked from a context without that sibling (e.g. an isolated
+Nix-store source), either set `GOSTI_NIXOS_MODULES_LOCK` to a real path or set
+`GOSTI_REPRO_PIN` explicitly — otherwise the build aborts.
 
 ### Build-egress overrides (host-dependent)
 
@@ -122,6 +141,10 @@ the prior `incus launch` argv exactly.
 | `--incus-share-host-nix-store` | bool | `false` | Before first start, mounts host `/nix/store` read-only and the host nix-daemon socket directory into the container; after it, installs `/usr/local/bin/nix*` wrappers that run the host's Nix client (resolved from `/run/current-system/sw/bin/nix` into `/nix/store`) with `NIX_REMOTE=daemon`, and verifies one runs. The guest is an untrusted daemon client (`Trusted: 0`). The paths are not caller-selectable. A host whose Nix client does not resolve into `/nix/store` refuses the create before anything is made. |
 | `--incus-reprobuild-store <dir>` | host path | empty | Before first start, mounts this existing host directory (the reprobuild BLAKE3 CAS) read-write. Content-addressed, so a guest cannot corrupt an existing entry. Through `gosti serve` it must be on the daemon's `--allow-incus-reprobuild-store` list (default `/var/lib/reprobuild/shared-store`). |
 | `--incus-reprobuild-store-guest-path <dir>` | guest path | the host path | In-guest mount point for `--incus-reprobuild-store`. |
+| `--incus-share-host-runquota` | bool | `false` | After first start, adds the `runquota` proxy device: it listens in the guest at `/run/runquota/runquotad.sock` (root, `0600`, in a `0700` directory) and forwards to the host RunQuota daemon (`RUNQUOTA_SOCKET` of the gosti process, else `/run/runquota/runquotad.sock`), connecting as the gosti process's uid and the rendezvous group when that user holds it. The guest's builds lease from the host budget as that user. Neither the uid nor the host endpoint is caller-selectable. The create fails, and removes the container, if the guest socket does not appear. |
+| `--incus-runquota-session <group>` | string | gosti's `RUNQUOTA_SESSION` | The RunQuota session group the guest's builds join, written to `environment.RUNQUOTA_SESSION` before first start (at most 128 bytes, no control characters); for a VM, the group its registration is held in. Requires `--incus-share-host-runquota` or `--incus-register-host-runquota`. |
+| `--incus-vm` | bool | `false` | Creates an Incus virtual machine (`incus init --vm`) instead of a container; the image must be a VM image. |
+| `--incus-register-host-runquota` | bool | `false` | With `--incus-vm`: before first start, registers the VM's shape (`--cpus` vCPUs and `--memory-mb`, both required) with the host RunQuota daemon (`RUNQUOTA_SOCKET`, else the provisioned rendezvous) through `runquota vm hold` (`GOSTI_RUNQUOTA_CMD`, else `runquota` on `PATH`) and waits for the grant; after it, reports the VM's process and vsock CID, and the registration ends when the VM does (a restart in place, such as a guest reboot, is followed to the VM's new process). The host holds the VM's memory while it runs and counts its vCPUs at full shape unless the guest's RunQuota daemon links over vsock. |
 | `--incus-profile <name>` | repeatable string | empty | Forwards existing administrator-created Incus profiles in the supplied order. Empty retains Incus's automatic `default` profile. An explicit list replaces it: include `--incus-profile default` first to retain its root disk and NIC before an overlay profile. |
 
 Profiles are applied at instance creation, before the first guest process.
