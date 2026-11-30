@@ -19,7 +19,14 @@
     # need (isonim/testing/legacy_api_gate, and the isonim-docs framework that
     # pairs with that isonim) are not on either `dev` yet. Return both to
     # `dev` once they promote `agents`.
-    isonim.url = "github:metacraft-labs/isonim/agents";
+    #
+    # Fetched with the git fetcher and `submodules=1` on purpose. The isonim
+    # tree holds a submodule gitlink (`src/isonim/layout/yoga`), and a
+    # `github:` input hashes a tree with an unfetched gitlink differently
+    # across Nix versions, so a lock written by one version fails with a NAR
+    # hash mismatch on another. Fetching the submodules makes the hash the
+    # same in every Nix version.
+    isonim.url = "git+https://github.com/metacraft-labs/isonim?ref=agents&submodules=1";
 
     # The static-site framework this site consumes. Its isonim follows ours so
     # there is exactly one isonim in the closure.
