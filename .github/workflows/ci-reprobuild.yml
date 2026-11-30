@@ -121,6 +121,14 @@ jobs:
         with:
           env-flavor: reprobuild
           gh-token: ${{ steps.ci-token.outputs.token }}
+          # The App credentials start the action's job-scoped credential
+          # broker. Without it the Nix GitHub credential is gh-token, an
+          # installation token that expires an hour after it is minted, and a
+          # runner that must build repro from source can spend longer than
+          # that inside this step: the flake fetch at the end then fails with
+          # 401. The broker re-mints the token before it expires.
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}
