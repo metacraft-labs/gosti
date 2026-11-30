@@ -194,9 +194,39 @@ first start, so it reaches the guest's init and every `incus exec`, but not a
 systemd service in the guest, which must set it itself. The group is only
 ranked within its owner's share, so naming one grants nothing.
 
+`--incus-runquota-host-socket <path>` (`runquotaHostSocket`) names the host
+socket the device connects to instead of the endpoint: the endpoint itself or
+a class socket beside it (`class-<class>.sock` in the endpoint's directory,
+such as `/run/runquota/class-ci.sock`), checked verbatim. On a class socket
+RunQuota puts every session in that class, so a container's builds run in
+the host's reservation for it with no configuration in the guest, whose
+socket stays `/run/runquota/runquotad.sock`. The forwarder holds one gid,
+the rendezvous directory's group, so the class socket must admit gosti's uid
+with that gid: owned by gosti's user, or in the rendezvous group with mode
+`0660`, or `0666`. A class socket whose group is another group refuses the
+forwarder even when gosti's user is a member of that group.
+
+The create refuses the host socket, whether named with this option or the
+endpoint by default, when its directory could hold an entry somebody else put
+there: a directory that is a
+symlink, is not owned by root, the RunQuota daemon's account or gosti's
+user, or is group- or world-writable; and a symlink or any non-socket at
+the socket's path (RunQuota's own rendezvous trust rule). A socket that does
+not exist yet is accepted, since its daemon may start later, but the create
+prints a warning naming it: until then builds in the container run unleased.
+Required settings, the session group among them, reach incus as
+`incus config set -- <name> <key>=<value>`, so a value that starts with `-`
+or contains `=` is still read as the value.
+
+The guest socket is root's with mode `0600`, so a guest process that is not
+root (a CI runner's `runner` user) cannot connect to it; that is unchanged.
+
 A guest that already serves `/run/runquota/runquotad.sock` fails the create,
-and any failed step force-deletes the container. The flags are not on the
-`gosti serve` exec policy.
+and any failed step force-deletes the container. `gosti serve` admits
+`--incus-share-host-runquota`, `--incus-runquota-session` and
+`--incus-runquota-host-socket` (see the serve notes for the rules it
+applies, including the `--allow-runquota-class` list a class socket must be
+on), but not the VM flags below.
 
 ### A VM registered with the host RunQuota daemon
 

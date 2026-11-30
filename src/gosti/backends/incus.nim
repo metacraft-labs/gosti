@@ -55,6 +55,8 @@ import ../types
 import ../auto
 import ../ephemeral_inventory
 import ../runquota_vm
+import ../runquota_rendezvous
+export runquota_rendezvous
 
 # ---------------------------------------------------------------------------
 # Backend type.
@@ -186,11 +188,27 @@ type
       ## at the standard rendezvous (``/run/runquota/runquotad.sock``, in a
       ## root-only ``0700`` directory) and forwards each connection to the
       ## host endpoint (``RUNQUOTA_SOCKET`` of THIS process when set, else
-      ## the provisioned ``/run/runquota/runquotad.sock``). The proxy
-      ## connects as this process's uid, so the host daemon reads the
-      ## container's builds as the container's owner -- whoever ran gosti --
-      ## and admits them in that owner's share; neither the uid nor the host
-      ## endpoint is caller-selectable. See ``runquotaProxyDeviceArgs``.
+      ## the provisioned ``/run/runquota/runquotad.sock``), or to one of
+      ## its class sockets (``runquotaHostSocket``). The proxy connects as
+      ## this process's uid, so the host daemon reads the container's builds
+      ## as the container's owner -- whoever ran gosti -- and admits them in
+      ## that owner's share; the uid is not caller-selectable, and the host
+      ## socket is limited to the daemon's own. See
+      ## ``runquotaProxyDeviceArgs``.
+    runquotaHostSocket*: string
+      ## The host socket the rendezvous forwards to. Empty ⇒ the daemon's
+      ## shared endpoint (``hostRunQuotaEndpoint()``). Otherwise it must be
+      ## that endpoint or a class socket beside it (``class-<class>.sock``
+      ## in the endpoint's directory; ``runquotaHostSocketProblem``), so a
+      ## host whose CI work has a reserved class can put a container's
+      ## builds in it: on a class socket every session gets the class.
+      ## Requires ``shareHostRunQuota``. The create also refuses it when
+      ## its directory is not one only root or the RunQuota daemon's
+      ## account can write, or when a symlink or other non-socket sits at
+      ## the path (``runquotaHostSocketTrustProblem``). The guest side is
+      ## unchanged
+      ## (``/run/runquota/runquotad.sock``), so clients in the guest need no
+      ## configuration either way.
     runquotaSession*: string
       ## The RunQuota session group the container's builds join, written to
       ## the container's ``environment.RUNQUOTA_SESSION`` before the first
@@ -1247,9 +1265,9 @@ proc applyConfig(b: IncusBackend, name: string, spec: EphemeralIncusSpec) =
 proc setRequiredConfig(b: IncusBackend, name, key, value: string) =
   # ``--`` ends incus's options, so a value (a RunQuota session group a
   # caller chose, say) that starts with ``-`` is read as part of the
-  # setting, not as an option. The ``<key>=<value>`` form: incus deprecates
-  # the separate-arguments one. Incus splits at the FIRST ``=``, so a value
-  # may contain ``=``.
+  # setting, not as an option.
+  # The ``<key>=<value>`` form: incus deprecates the separate-arguments
+  # one. Incus splits at the FIRST ``=``, so a value may contain ``=``.
   let r = b.runIncus(@["config", "set", "--", name, key & "=" & value],
                      timeoutSec = incusConfigTimeoutSec())
   if r.exitCode != 0:
@@ -1374,30 +1392,17 @@ const
   IncusRunQuotaGuestSocket* = "/run/runquota/runquotad.sock"
     ## The standard Linux rendezvous, so a client in the guest finds the
     ## daemon with no configuration (RunQuota's endpoint discovery).
-  DefaultRunQuotaHostEndpoint* = "/run/runquota/runquotad.sock"
-    ## The provisioned host rendezvous, used unless ``RUNQUOTA_SOCKET`` is set
-    ## in this process's environment.
   IncusRunQuotaSessionKey* = "environment.RUNQUOTA_SESSION"
-  RunQuotaSessionMaxBytes* = 128
-    ## RunQuota's limit on a session group name.
+  # ``DefaultRunQuotaHostEndpoint``, ``hostRunQuotaEndpoint``,
+  # ``runquotaSessionProblem`` and the class-socket rule live in
+  # ``runquota_rendezvous`` (re-exported here), which serve's exec policy
+  # shares.
 
-proc hostRunQuotaEndpoint*(): string =
-  ## The host endpoint the proxy forwards to: what a RunQuota client in this
-  ## process would use (``RUNQUOTA_SOCKET``, else the provisioned path).
-  let fromEnv = getEnv("RUNQUOTA_SOCKET")
-  if fromEnv.len > 0: fromEnv else: DefaultRunQuotaHostEndpoint
-
-proc runquotaSessionProblem*(name: string): string =
-  ## Why ``name`` cannot be a RunQuota session group, or "" when it can. The
-  ## same rule RunQuota's client applies to ``RUNQUOTA_SESSION``: at most
-  ## 128 bytes and no control characters (an empty name means "no group").
-  if name.len > RunQuotaSessionMaxBytes:
-    return "a RunQuota session group is at most " & $RunQuotaSessionMaxBytes &
-      " bytes, got " & $name.len
-  for c in name:
-    if ord(c) < 32 or ord(c) == 127:
-      return "a RunQuota session group must not contain control characters"
-  ""
+proc effectiveRunQuotaHostSocket*(spec: EphemeralIncusSpec): string =
+  ## The host socket the rendezvous forwards to: the spec's, else the
+  ## daemon's shared endpoint.
+  if spec.runquotaHostSocket.len > 0: spec.runquotaHostSocket
+  else: hostRunQuotaEndpoint()
 
 proc effectiveRunQuotaSession*(spec: EphemeralIncusSpec): string =
   ## The group the container's builds join: the spec's, else this process's
@@ -1424,6 +1429,13 @@ proc runquotaProxyDeviceArgs*(container, hostEndpoint: string;
   ## ``0600``, inside the ``0700`` directory gosti creates, which is what a
   ## RunQuota client running as guest root accepts with no ``runquota``
   ## account in the guest (its single-user rendezvous policy).
+  ##
+  ## A non-root guest user (a CI runner's ``runner``) therefore cannot
+  ## connect. Letting one would change ``uid=0 gid=0 mode=0600`` here (and
+  ## the ``0700`` directory ``attachHostRunQuota`` creates) to that user's
+  ## gid and a group-writable mode; it widens the client's single-user
+  ## trust rule for the guest socket, so it is deliberately left as it is
+  ## until that is decided.
   ## https://linuxcontainers.org/incus/docs/main/reference/devices_proxy/
   @["config", "device", "add", container, IncusRunQuotaDevice, "proxy",
     "connect=unix:" & hostEndpoint,
@@ -1504,15 +1516,47 @@ proc runquotaSpecProblem*(spec: EphemeralIncusSpec): string =
   if spec.shareHostRunQuota and spec.virtualMachine:
     return "shareHostRunQuota forwards a socket into a container; a VM is " &
       "registered instead (registerWithHostRunQuota)"
+  if spec.runquotaHostSocket.len > 0 and not spec.shareHostRunQuota:
+    return "runquotaHostSocket is set without shareHostRunQuota"
   if not spec.shareHostRunQuota:
     return ""
   let endpoint = hostRunQuotaEndpoint()
   if not endpoint.isAbsolute or '\0' in endpoint:
     return "the host RunQuota endpoint '" & endpoint &
       "' (RUNQUOTA_SOCKET) is not an absolute path"
+  if spec.runquotaHostSocket.len > 0:
+    let socketProblem = runquotaHostSocketProblem(spec.runquotaHostSocket,
+                                                  endpoint)
+    if socketProblem.len > 0:
+      return socketProblem
+  # Whichever socket the forwarder will connect to -- one the caller named,
+  # or the endpoint by default -- is only what it claims to be if nobody
+  # else can put entries in its directory. Both forms are judged alike.
+  let trustProblem = runquotaHostSocketTrustProblem(
+    spec.effectiveRunQuotaHostSocket())
+  if trustProblem.len > 0:
+    return trustProblem
   runquotaSessionProblem(effectiveRunQuotaSession(spec))
 
-proc attachHostRunQuota(b: IncusBackend, name: string) =
+proc runquotaHostSocketWarning*(spec: EphemeralIncusSpec): string =
+  ## A warning for a create whose host socket does not exist yet, or "".
+  ## The create still goes ahead (the daemon may start, or the class may be
+  ## declared, later), but until then every build in the container fails to
+  ## reach a daemon and RunQuota's client runs it unleased, so the operator
+  ## is told which socket is missing. The backend does not print it: the
+  ## caller emits it through its own log (the CLI's ``logEvent``, so
+  ## ``--log-format json`` gets a JSON event), as for every other event of a
+  ## create.
+  if not spec.shareHostRunQuota: return ""
+  let socket = spec.effectiveRunQuotaHostSocket()
+  if runquotaHostSocketMissing(socket):
+    "the host RunQuota socket " & socket & " does not exist; until a " &
+      "daemon serves it, builds in the container cannot reach RunQuota and " &
+      "run unleased"
+  else: ""
+
+proc attachHostRunQuota(b: IncusBackend, name: string;
+                        spec: EphemeralIncusSpec) =
   ## After the first start: create the guest rendezvous directory, add the
   ## proxy device, and prove its listener is there. A guest that already has
   ## something at the rendezvous (a daemon of its own) fails the add, and
@@ -1526,7 +1570,14 @@ proc attachHostRunQuota(b: IncusBackend, name: string) =
     raise newGostiError($b.id, lpStartup,
       "creating " & IncusRunQuotaGuestDir & " in " & name & " failed (exit " &
       $dir.exitCode & "): " & dir.stdout)
-  let endpoint = hostRunQuotaEndpoint()
+  let endpoint = spec.effectiveRunQuotaHostSocket()
+  # A class socket sits in the shared endpoint's directory, so the gid that
+  # searches that directory is the same for both. The forwarder holds that
+  # ONE gid and no supplementary groups, so a class socket it can connect to
+  # must admit this uid with that gid: owned by this uid, or in the
+  # rendezvous group with ``0660``, or ``0666``. A class socket whose group
+  # is some other group (one this process is also a member of) refuses the
+  # forwarder even though this process itself could connect.
   let creds = hostRunQuotaCredentials(endpoint)
   let add = b.runIncus(runquotaProxyDeviceArgs(name, endpoint, creds.uid,
                                                creds.gid),
@@ -1878,7 +1929,7 @@ proc provisionEphemeralClone*(b: IncusBackend,
       if spec.shareHostNixStore:
         b.installSharedNixClient(spec.name, nixBinDir)
       if spec.shareHostRunQuota:
-        b.attachHostRunQuota(spec.name)
+        b.attachHostRunQuota(spec.name, spec)
   except CatchableError as e:
     discard b.deleteContainer(spec.name)
     if holding:

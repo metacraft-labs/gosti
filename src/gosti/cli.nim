@@ -204,6 +204,11 @@ type
     incusRunQuotaSession*: string ## ``--incus-runquota-session <group>`` —
                                  ## the RunQuota session group they join;
                                  ## empty ⇒ this process's RUNQUOTA_SESSION.
+    incusRunQuotaHostSocket*: string ## ``--incus-runquota-host-socket
+                                 ## <path>`` — the host socket the guest's
+                                 ## rendezvous forwards to: the daemon's
+                                 ## endpoint or a ``class-<class>.sock``
+                                 ## beside it; empty ⇒ the endpoint.
     incusVm*: bool               ## ``--incus-vm`` — an Incus VIRTUAL
                                  ## MACHINE (``incus init --vm``) instead of
                                  ## a container.
@@ -305,6 +310,12 @@ type
                                  ## ``--incus-reprobuild-store`` directories
                                  ## ``/v1/exec`` admits. Else
                                  ## ``$GOSTI_SERVE_ALLOW_INCUS_REPROBUILD_STORES``.
+    allowRunquotaClasses*: seq[string] ## ``serve
+                                 ## --allow-runquota-class <class>``
+                                 ## (repeatable): the RunQuota classes whose
+                                 ## socket ``--incus-runquota-host-socket``
+                                 ## may name via ``/v1/exec``. Else
+                                 ## ``$GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES``.
 
 const HelpText = """
 gosti <subcommand> [flags]
@@ -579,6 +590,17 @@ Common flags:
                                   builds join (environment.RUNQUOTA_SESSION;
                                   default: this process's RUNQUOTA_SESSION).
                                   Requires --incus-share-host-runquota.
+  --incus-runquota-host-socket <path>
+                                  The host socket the guest's rendezvous
+                                  forwards to (default: the daemon's
+                                  endpoint). Only the endpoint itself or a
+                                  class socket beside it (class-<class>.sock
+                                  in the endpoint's directory, e.g.
+                                  /run/runquota/class-ci.sock) is accepted;
+                                  on a class socket the guest's builds run
+                                  in that class. The guest path stays
+                                  /run/runquota/runquotad.sock. Requires
+                                  --incus-share-host-runquota.
   --incus-vm                      Incus run --ephemeral only: create a
                                   virtual machine (incus init --vm) instead
                                   of a container (the image must be a VM
@@ -652,6 +674,7 @@ serve daemon (RA1 remoting — the authenticated network access point):
                    [--serve-threads <n>] [--exec-deadline-sec <n>]
                    [--allow-image-root <dir>]... [--allow-incus-profile <name>]...
                    [--allow-incus-reprobuild-store <dir>]...
+                   [--allow-runquota-class <class>]...
                    [--enroll-secret-file <f>] [--identity-ttl-sec <n>]
                    [--host-id <name>]
     Expose the gosti CLI backend ops over a versioned HTTP/JSON RPC
@@ -689,6 +712,13 @@ serve daemon (RA1 remoting — the authenticated network access point):
                                   /var/lib/reprobuild/shared-store). Also
                                   $GOSTI_SERVE_ALLOW_INCUS_REPROBUILD_STORES
                                   (path-list).
+  --allow-runquota-class <class>  Repeatable. The RunQuota classes whose
+                                  socket (class-<class>.sock beside the
+                                  daemon's endpoint) --incus-runquota-host-
+                                  socket may name. Default: none, so only the
+                                  shared endpoint is reachable. Also
+                                  $GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES
+                                  (comma-separated).
 
   RA6 enrollment / signed capability manifest (GET /v1/manifest):
   --enroll-secret-file <path>     Per-host enrollment secret (prefer over
@@ -837,6 +867,13 @@ proc checkedIncusProfile*(source, name: string): string =
         source & " '" & name & "' is not a plain profile name")
   name
 
+proc checkedRunquotaClass(source, name: string): string =
+  ## An ``--allow-runquota-class`` entry: a RunQuota class name.
+  let problem = runquotaClassProblem(name)
+  if problem.len > 0:
+    raise newException(ValueError, source & " '" & name & "': " & problem)
+  name
+
 proc serveAllowlistsFromEnv*(opts: var CliOpts) =
   ## Fill the serve allowlists from the environment when no flag set them:
   ## ``GOSTI_SERVE_ALLOW_IMAGE_ROOTS`` (a ``PATH``-style list) and
@@ -860,6 +897,11 @@ proc serveAllowlistsFromEnv*(opts: var CliOpts) =
       if dir.strip.len > 0:
         opts.allowIncusReprobuildStores.add(checkedAbsoluteDir(
           "GOSTI_SERVE_ALLOW_INCUS_REPROBUILD_STORES", dir.strip))
+  if opts.allowRunquotaClasses.len == 0:
+    for name in getEnv("GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES").split(','):
+      if name.strip.len > 0:
+        opts.allowRunquotaClasses.add(checkedRunquotaClass(
+          "GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES", name.strip))
 
 proc parseCliOpts*(args: seq[string]): CliOpts =
   ## Minimal hand-rolled parser. Keeps the binary dependency-free.
@@ -1046,6 +1088,19 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
       if problem.len > 0:
         raise newException(ValueError, "--incus-runquota-session: " & problem)
       result.incusRunQuotaSession = args[i]
+      inc i
+    of "--incus-runquota-host-socket":
+      inc i
+      if i >= args.len or args[i].len == 0:
+        raise newException(ValueError,
+          "--incus-runquota-host-socket requires a socket path")
+      # Checked against the endpoint THIS process forwards for (its
+      # RUNQUOTA_SOCKET), the same check the backend repeats at create.
+      let problem = runquotaHostSocketProblem(args[i], hostRunQuotaEndpoint())
+      if problem.len > 0:
+        raise newException(ValueError,
+          "--incus-runquota-host-socket: " & problem)
+      result.incusRunQuotaHostSocket = args[i]
       inc i
     of "--incus-reprobuild-store":
       inc i
@@ -1240,6 +1295,14 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
       result.allowIncusReprobuildStores.add(
         checkedAbsoluteDir("--allow-incus-reprobuild-store", args[i]))
       inc i
+    of "--allow-runquota-class":
+      inc i
+      if i >= args.len:
+        raise newException(ValueError,
+          "--allow-runquota-class requires a class name")
+      result.allowRunquotaClasses.add(
+        checkedRunquotaClass("--allow-runquota-class", args[i]))
+      inc i
     of "-h", "--help":
       result.subcommand = "help"
       inc i
@@ -1301,13 +1364,14 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
       result.incusReprobuildStore.len > 0 or
       result.incusReprobuildStoreGuestPath.len > 0 or
       result.incusShareHostRunQuota or result.incusRunQuotaSession.len > 0 or
-      result.incusVm or result.incusRegisterHostRunQuota:
+      result.incusRunQuotaHostSocket.len > 0 or result.incusVm or result.incusRegisterHostRunQuota:
     if result.subcommand != "run" or not result.ephemeral or
        result.backend.toLowerAscii() != $biIncus:
       raise newException(ValueError,
         "--incus-security-nesting/--incus-nested-kvm/--incus-profile/" &
         "--incus-share-host-nix-store/--incus-reprobuild-store*/" &
         "--incus-share-host-runquota/--incus-runquota-session/" &
+        "--incus-runquota-host-socket/" &
         "--incus-vm/--incus-register-host-runquota require " &
         "run --ephemeral --backend incus")
   if result.incusRunQuotaSession.len > 0 and
@@ -1316,6 +1380,10 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
     raise newException(ValueError,
       "--incus-runquota-session requires --incus-share-host-runquota or " &
       "--incus-register-host-runquota")
+  if result.incusRunQuotaHostSocket.len > 0 and
+      not result.incusShareHostRunQuota:
+    raise newException(ValueError,
+      "--incus-runquota-host-socket requires --incus-share-host-runquota")
   if result.incusRegisterHostRunQuota and not result.incusVm:
     raise newException(ValueError,
       "--incus-register-host-runquota requires --incus-vm")
@@ -1866,8 +1934,14 @@ proc cmdRunEphemeralIncus(opts: CliOpts): int =
     reprobuildStoreGuestPath: opts.incusReprobuildStoreGuestPath,
     shareHostRunQuota: opts.incusShareHostRunQuota,
     runquotaSession: opts.incusRunQuotaSession,
+    runquotaHostSocket: opts.incusRunQuotaHostSocket,
     virtualMachine: opts.incusVm,
     registerWithHostRunQuota: opts.incusRegisterHostRunQuota)
+  let runquotaWarning = runquotaHostSocketWarning(spec)
+  if runquotaWarning.len > 0:
+    logEvent(opts.logFormat, "warn", runquotaWarning,
+             {"backend": $biIncus, "name": opts.baseline,
+              "runquota_socket": spec.effectiveRunQuotaHostSocket()})
   logEvent(opts.logFormat, "info", "ephemeral container: launch",
            {"backend": $biIncus, "name": opts.baseline,
             "base": (if opts.baseImage.len > 0: opts.baseImage else: ib.baseImage)})
@@ -3363,7 +3437,8 @@ proc serveConfigFor*(cliOpts: CliOpts, token, host: string,
     execDeadlineSec: opts.execDeadlineSec,
     allowImageRoots: opts.allowImageRoots,
     allowIncusProfiles: opts.allowIncusProfiles,
-    allowIncusReprobuildStores: opts.allowIncusReprobuildStores)
+    allowIncusReprobuildStores: opts.allowIncusReprobuildStores,
+    allowRunquotaClasses: opts.allowRunquotaClasses)
 
 proc cmdServe(opts: CliOpts): int =
   ## Run the remoting daemon. Binds an authenticated HTTP/JSON endpoint and

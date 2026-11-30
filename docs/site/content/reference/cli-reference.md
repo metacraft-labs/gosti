@@ -299,7 +299,10 @@ daemon's exec policy are accepted; host-path options such as `--mount`,
 `--user-data` and `--state-dir` are refused there. `--incus-profile` must be
 on the daemon's `--allow-incus-profile` list (default: `default` only),
 `--incus-reprobuild-store` on its `--allow-incus-reprobuild-store` list
-(default: `/var/lib/reprobuild/shared-store` only), and a
+(default: `/var/lib/reprobuild/shared-store` only),
+`--incus-runquota-host-socket` must be the RunQuota daemon's endpoint or the
+socket of a class on its `--allow-runquota-class` list (default: none, so
+the endpoint only), in a rendezvous directory no other user can write, and a
 `--source-image`/`--base-image` file path must be a disk image of the
 backend's format, with no backing file, data file or parent outside the same
 check, under one of the daemon's `--allow-image-root` directories. When none
