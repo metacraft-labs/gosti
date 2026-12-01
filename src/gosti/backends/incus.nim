@@ -1224,8 +1224,10 @@ proc listDevices*(b: IncusBackend, container: string): seq[string] =
 const
   IncusLimitsCpuKey* = "limits.cpu"
   IncusLimitsMemoryKey* = "limits.memory"
+  IncusRawLxcKey* = "raw.lxc"
 
-proc incusEphemeralLimits*(cpus, memoryMB: int): Table[string, string] =
+proc incusEphemeralLimits*(cpus, memoryMB: int; cpuIdle = false;
+                           memoryLowMB = 0): Table[string, string] =
   ## The ``incus config`` keys that bound one per-job container's resources.
   ##
   ## ``cpus > 0`` ⇒ ``limits.cpu = "<cpus>"`` (a CPU COUNT: incusd pins the
@@ -1235,11 +1237,26 @@ proc incusEphemeralLimits*(cpus, memoryMB: int): Table[string, string] =
   ## ``limits.memory = "<memoryMB>MiB"``. A zero/negative value sets no key,
   ## so a caller that passes neither gets an empty table and a container that
   ## is byte-identical to one created without limits.
+  ##
+  ## ``cpuIdle`` ⇒ the container's cgroup runs ``cpu.idle = 1``: it gets CPU
+  ## only when no normal task wants it, and takes every core nobody else
+  ## does. ``memoryLowMB > 0`` ⇒ ``memory.low`` protects that much of its
+  ## working set from reclaim. incus exposes neither, so both are ``raw.lxc``
+  ## cgroup2 lines. Its own ``limits.cpu.priority`` maps 0..10 onto
+  ## ``cpu.weight`` 90..100, too narrow to give priority (infra
+  ## docs/CI-Runner-Priority.md §4, measured on incus 7.0.1).
   result = initTable[string, string]()
   if cpus > 0:
     result[IncusLimitsCpuKey] = $cpus
   if memoryMB > 0:
     result[IncusLimitsMemoryKey] = $memoryMB & "MiB"
+  var rawLxc: seq[string]
+  if cpuIdle:
+    rawLxc.add("lxc.cgroup2.cpu.idle = 1")
+  if memoryLowMB > 0:
+    rawLxc.add("lxc.cgroup2.memory.low = " & $(memoryLowMB * 1024 * 1024))
+  if rawLxc.len > 0:
+    result[IncusRawLxcKey] = rawLxc.join("\n")
 
 proc hasResourceLimits(spec: EphemeralIncusSpec): bool =
   spec.config.hasKey(IncusLimitsCpuKey) or
