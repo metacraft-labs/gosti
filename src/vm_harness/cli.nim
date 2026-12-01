@@ -94,6 +94,8 @@ type
     purge*: bool
     cpus*: int
     memoryMB*: int
+    incusCpuIdle*: bool        ## ``--incus-cpu-idle``: cgroup ``cpu.idle = 1``
+    incusMemoryLowMB*: int     ## ``--incus-memory-low-mb``: cgroup ``memory.low``
     diskGB*: int
     outputDir*: string
     ephemeralPrefix*: string
@@ -515,6 +517,13 @@ Common flags:
                                   the container's limits.cpu (a CPU count)
                                   and limits.memory (MiB) before first start.
                                   Omitted ⇒ the container is uncapped.
+  --incus-cpu-idle                With run --ephemeral --backend incus: the
+                                  container's cgroup runs cpu.idle = 1, so it
+                                  gets CPU only when no normal task wants it
+                                  (and every core nobody else uses).
+  --incus-memory-low-mb <int>     With run --ephemeral --backend incus: the
+                                  cgroup's memory.low, MiB of working set
+                                  protected from reclaim (≤ --memory-mb).
   --cpus/--memory-mb (Tart)       tart-macos / tart-linux-arm: every per-job
                                   clone gets this CPU count and memory (MiB)
                                   via `tart set --cpu/--memory` while stopped,
@@ -833,6 +842,11 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
     of "--incus-share-host-nix-store":
       result.incusShareHostNixStore = true
       inc i
+    of "--incus-cpu-idle":
+      result.incusCpuIdle = true
+      inc i
+    of "--incus-memory-low-mb":
+      inc i; result.incusMemoryLowMB = parseInt(args[i]); inc i
     of "--incus-reprobuild-store":
       inc i
       if i >= args.len:
@@ -1064,6 +1078,20 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
       result.incusReprobuildStore.len == 0:
     raise newException(ValueError,
       "--incus-reprobuild-store-guest-path requires --incus-reprobuild-store")
+  if result.incusCpuIdle or result.incusMemoryLowMB != 0:
+    if result.subcommand != "run" or not result.ephemeral or
+       result.backend.toLowerAscii() != $biIncus:
+      raise newException(ValueError,
+        "--incus-cpu-idle/--incus-memory-low-mb require " &
+        "run --ephemeral --backend incus")
+    if result.incusMemoryLowMB < 0:
+      raise newException(ValueError,
+        "--incus-memory-low-mb must be a positive MiB count")
+    if result.memoryMB > 0 and result.incusMemoryLowMB > result.memoryMB:
+      raise newException(ValueError,
+        "--incus-memory-low-mb (" & $result.incusMemoryLowMB &
+        ") exceeds --memory-mb (" & $result.memoryMB &
+        "): memory.low cannot protect more than the container may hold")
 
 proc logEvent*(format: LogFormat, level: string, msg: string,
               fields: openArray[(string, string)] = []) =
@@ -1594,7 +1622,8 @@ proc cmdRunEphemeralIncus(opts: CliOpts): int =
     baseImage: opts.baseImage,
     ephemeral: false,
     userData: userData,
-    config: incusEphemeralLimits(opts.cpus, opts.memoryMB),
+    config: incusEphemeralLimits(opts.cpus, opts.memoryMB,
+                                 opts.incusCpuIdle, opts.incusMemoryLowMB),
     securityNesting: opts.incusSecurityNesting,
     nestedKvm: opts.incusNestedKvm,
     shareHostNixStore: opts.incusShareHostNixStore,
