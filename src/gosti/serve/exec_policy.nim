@@ -129,6 +129,7 @@ const
     ("--incus-share-host-runquota", fkSwitch),
     ("--incus-runquota-session", fkValue),
     ("--incus-runquota-host-socket", fkValue),
+    ("--incus-cpu-idle", fkSwitch), ("--incus-memory-low-mb", fkValue),
     ("--cpus", fkValue),
     ("--memory-mb", fkValue), ("--disk-gb", fkValue),
     ("--uefi-loader", fkValue), ("--uefi-nvram-template", fkValue),
