@@ -55,6 +55,8 @@ import ../types
 import ../auto
 import ../ephemeral_inventory
 import ../runquota_vm
+import ../runquota_rendezvous
+export runquota_rendezvous
 
 # ---------------------------------------------------------------------------
 # Backend type.
@@ -183,14 +185,32 @@ type
       ## so builds in it lease CPU and memory from the host budget instead of
       ## running unbounded or under a daemon of their own. After the first
       ## start, the fixed ``proxy`` device ``runquota`` listens in the guest
-      ## at the standard rendezvous (``/run/runquota/runquotad.sock``, in a
-      ## root-only ``0700`` directory) and forwards each connection to the
-      ## host endpoint (``RUNQUOTA_SOCKET`` of THIS process when set, else
-      ## the provisioned ``/run/runquota/runquotad.sock``). The proxy
-      ## connects as this process's uid, so the host daemon reads the
-      ## container's builds as the container's owner -- whoever ran gosti --
-      ## and admits them in that owner's share; neither the uid nor the host
-      ## endpoint is caller-selectable. See ``runquotaProxyDeviceArgs``.
+      ## at the standard rendezvous (``/run/runquota/runquotad.sock``) and
+      ## forwards each connection to the host endpoint (``RUNQUOTA_SOCKET``
+      ## of THIS process when set, else the provisioned
+      ## ``/run/runquota/runquotad.sock``), or to one of
+      ## its class sockets (``runquotaHostSocket``). The proxy connects as
+      ## this process's uid, so the host daemon reads the container's builds
+      ## as the container's owner -- whoever ran gosti -- and admits them in
+      ## that owner's share; the uid is not caller-selectable, and the host
+      ## socket is limited to the daemon's own. Inside the guest, only root
+      ## may connect, unless the guest has a ``runquota`` group and a
+      ## ``runquota`` account: then the members of that group may
+      ## (``runquotaGuestLayout``). See ``runquotaProxyDeviceArgs``.
+    runquotaHostSocket*: string
+      ## The host socket the rendezvous forwards to. Empty ⇒ the daemon's
+      ## shared endpoint (``hostRunQuotaEndpoint()``). Otherwise it must be
+      ## that endpoint or a class socket beside it (``class-<class>.sock``
+      ## in the endpoint's directory; ``runquotaHostSocketProblem``), so a
+      ## host whose CI work has a reserved class can put a container's
+      ## builds in it: on a class socket every session gets the class.
+      ## Requires ``shareHostRunQuota``. The create also refuses it when
+      ## its directory is not one only root or the RunQuota daemon's
+      ## account can write, or when a symlink or other non-socket sits at
+      ## the path (``runquotaHostSocketTrustProblem``). The guest side is
+      ## unchanged
+      ## (``/run/runquota/runquotad.sock``), so clients in the guest need no
+      ## configuration either way.
     runquotaSession*: string
       ## The RunQuota session group the container's builds join, written to
       ## the container's ``environment.RUNQUOTA_SESSION`` before the first
@@ -1204,8 +1224,10 @@ proc listDevices*(b: IncusBackend, container: string): seq[string] =
 const
   IncusLimitsCpuKey* = "limits.cpu"
   IncusLimitsMemoryKey* = "limits.memory"
+  IncusRawLxcKey* = "raw.lxc"
 
-proc incusEphemeralLimits*(cpus, memoryMB: int): Table[string, string] =
+proc incusEphemeralLimits*(cpus, memoryMB: int; cpuIdle = false;
+                           memoryLowMB = 0): Table[string, string] =
   ## The ``incus config`` keys that bound one per-job container's resources.
   ##
   ## ``cpus > 0`` ⇒ ``limits.cpu = "<cpus>"`` (a CPU COUNT: incusd pins the
@@ -1215,11 +1237,26 @@ proc incusEphemeralLimits*(cpus, memoryMB: int): Table[string, string] =
   ## ``limits.memory = "<memoryMB>MiB"``. A zero/negative value sets no key,
   ## so a caller that passes neither gets an empty table and a container that
   ## is byte-identical to one created without limits.
+  ##
+  ## ``cpuIdle`` ⇒ the container's cgroup runs ``cpu.idle = 1``: it gets CPU
+  ## only when no normal task wants it, and takes every core nobody else
+  ## does. ``memoryLowMB > 0`` ⇒ ``memory.low`` protects that much of its
+  ## working set from reclaim. incus exposes neither, so both are ``raw.lxc``
+  ## cgroup2 lines. Its own ``limits.cpu.priority`` maps 0..10 onto
+  ## ``cpu.weight`` 90..100, too narrow to give priority (infra
+  ## docs/CI-Runner-Priority.md §4, measured on incus 7.0.1).
   result = initTable[string, string]()
   if cpus > 0:
     result[IncusLimitsCpuKey] = $cpus
   if memoryMB > 0:
     result[IncusLimitsMemoryKey] = $memoryMB & "MiB"
+  var rawLxc: seq[string]
+  if cpuIdle:
+    rawLxc.add("lxc.cgroup2.cpu.idle = 1")
+  if memoryLowMB > 0:
+    rawLxc.add("lxc.cgroup2.memory.low = " & $(memoryLowMB * 1024 * 1024))
+  if rawLxc.len > 0:
+    result[IncusRawLxcKey] = rawLxc.join("\n")
 
 proc hasResourceLimits(spec: EphemeralIncusSpec): bool =
   spec.config.hasKey(IncusLimitsCpuKey) or
@@ -1245,7 +1282,12 @@ proc applyConfig(b: IncusBackend, name: string, spec: EphemeralIncusSpec) =
         r.stdout)
 
 proc setRequiredConfig(b: IncusBackend, name, key, value: string) =
-  let r = b.runIncus(@["config", "set", name, key, value],
+  # ``--`` ends incus's options, so a value (a RunQuota session group a
+  # caller chose, say) that starts with ``-`` is read as part of the
+  # setting, not as an option.
+  # The ``<key>=<value>`` form: incus deprecates the separate-arguments
+  # one. Incus splits at the FIRST ``=``, so a value may contain ``=``.
+  let r = b.runIncus(@["config", "set", "--", name, key & "=" & value],
                      timeoutSec = incusConfigTimeoutSec())
   if r.exitCode != 0:
     raise newGostiError($b.id, lpProvisioning,
@@ -1369,30 +1411,17 @@ const
   IncusRunQuotaGuestSocket* = "/run/runquota/runquotad.sock"
     ## The standard Linux rendezvous, so a client in the guest finds the
     ## daemon with no configuration (RunQuota's endpoint discovery).
-  DefaultRunQuotaHostEndpoint* = "/run/runquota/runquotad.sock"
-    ## The provisioned host rendezvous, used unless ``RUNQUOTA_SOCKET`` is set
-    ## in this process's environment.
   IncusRunQuotaSessionKey* = "environment.RUNQUOTA_SESSION"
-  RunQuotaSessionMaxBytes* = 128
-    ## RunQuota's limit on a session group name.
+  # ``DefaultRunQuotaHostEndpoint``, ``hostRunQuotaEndpoint``,
+  # ``runquotaSessionProblem`` and the class-socket rule live in
+  # ``runquota_rendezvous`` (re-exported here), which serve's exec policy
+  # shares.
 
-proc hostRunQuotaEndpoint*(): string =
-  ## The host endpoint the proxy forwards to: what a RunQuota client in this
-  ## process would use (``RUNQUOTA_SOCKET``, else the provisioned path).
-  let fromEnv = getEnv("RUNQUOTA_SOCKET")
-  if fromEnv.len > 0: fromEnv else: DefaultRunQuotaHostEndpoint
-
-proc runquotaSessionProblem*(name: string): string =
-  ## Why ``name`` cannot be a RunQuota session group, or "" when it can. The
-  ## same rule RunQuota's client applies to ``RUNQUOTA_SESSION``: at most
-  ## 128 bytes and no control characters (an empty name means "no group").
-  if name.len > RunQuotaSessionMaxBytes:
-    return "a RunQuota session group is at most " & $RunQuotaSessionMaxBytes &
-      " bytes, got " & $name.len
-  for c in name:
-    if ord(c) < 32 or ord(c) == 127:
-      return "a RunQuota session group must not contain control characters"
-  ""
+proc effectiveRunQuotaHostSocket*(spec: EphemeralIncusSpec): string =
+  ## The host socket the rendezvous forwards to: the spec's, else the
+  ## daemon's shared endpoint.
+  if spec.runquotaHostSocket.len > 0: spec.runquotaHostSocket
+  else: hostRunQuotaEndpoint()
 
 proc effectiveRunQuotaSession*(spec: EphemeralIncusSpec): string =
   ## The group the container's builds join: the spec's, else this process's
@@ -1412,18 +1441,284 @@ proc runquotaProxyGid*(endpointDirGid, egid: int64;
   else:
     egid
 
+# ---------------------------------------------------------------------------
+# Who may connect INSIDE the guest.
+#
+# A RunQuota client checks the rendezvous before it connects, and what it
+# checks depends on the machine it runs on (``runquota_ipc``'s rendezvous
+# policy, the same rule the host's own clients follow):
+#
+# * no ``runquota`` group: the single-user layout -- directory ``0700`` and
+#   socket ``0600``, owned by the ``runquota`` account if there is one, else
+#   by the client itself. For guest root in a guest with neither, that is a
+#   root-owned ``0700`` directory, and only root may connect.
+# * a ``runquota`` group: the shared layout -- the directory must be exactly
+#   ``0750``, in group ``runquota``, owned by the ``runquota`` account when
+#   one exists and otherwise by the client itself. Members of the group
+#   connect to a ``0660`` socket in that group.
+#
+# A CI job runs as an unprivileged guest user (a runner image's ``runner``),
+# which the single-user layout shuts out. An image whose jobs must lease
+# therefore carries a ``runquota`` group with that user in it AND a
+# ``runquota`` system account, and the rendezvous is created for them. The
+# account is not optional: with the group alone, every client expects the
+# directory to be owned by ITSELF, so root and ``runner`` would each refuse
+# the directory the other accepts. Likewise an account without the group
+# leaves every client expecting the account to own a ``0700`` directory that
+# only it could enter. So a guest with exactly one of the two fails the
+# create instead of getting a rendezvous some of its clients refuse.
+#
+# The ids are resolved inside the guest (``getent``, or the account files in a
+# guest without it) every time the device is added: nothing assumes the image
+# and the host, or two images, agree on them. Two limits of that lookup:
+#
+# * glibc's ``getent`` also exits 2 ("no such entry") when a directory
+#   service backend (LDAP, sssd) is unreachable, so a guest whose
+#   ``runquota`` accounts live only in a directory service can be read as
+#   having neither and get the root-only layout. Its clients, once the
+#   service answers, then refuse that rendezvous. Runner images keep both
+#   accounts in the local files, which is what this is built for.
+# * The guest's ``RUNQUOTA_ENDPOINT_GROUP`` and ``RUNQUOTA_ENDPOINT_OWNER_UID``
+#   overrides, which change the group and owner a client expects, are not
+#   consulted: gosti lays out the default ``runquota`` group and account.
+#
+# After the device is added, the create reads the directory's and the
+# socket's owner and mode back from the guest (``runquotaRendezvousProblem``)
+# and fails on any difference from the layout, so a guest whose ``/run`` or
+# Incus build does not honour them is caught at create, not by the first
+# client that refuses the rendezvous.
+# The host side is unchanged by any of this -- every connection still reaches
+# the host daemon as the forwarder's credential, the container's owner.
+# ---------------------------------------------------------------------------
+
+const
+  IncusRunQuotaGuestGroup* = "runquota"
+    ## The group a guest's RunQuota clients treat as the admission boundary.
+  IncusRunQuotaGuestAccount* = "runquota"
+    ## The system account a guest's clients expect to own the rendezvous
+    ## once the group exists.
+  GetentKeyNotFound = 2
+    ## ``getent``'s exit status for "no such entry" (glibc and musl alike).
+  MaxGuestId = 4294967294'i64
+    ## The largest valid uid/gid; ``4294967295`` is ``(uid_t)-1``, "no id".
+
+type
+  RunQuotaGuestLayout* = object
+    ## Owner and mode of the guest rendezvous directory and socket.
+    dirUid*, dirGid*: int64
+    dirMode*: int
+    socketUid*, socketGid*: int64
+    socketMode*: int
+
+  GuestIdLookup* = object
+    ## One ``getent`` answer from the guest. ``problem`` non-empty means the
+    ## answer could not be trusted, and the create must fail with it.
+    found*: bool
+    id*: int64
+    problem*: string
+
+const RunQuotaSingleUserGuestLayout* = RunQuotaGuestLayout(
+  dirUid: 0, dirGid: 0, dirMode: 0o700,
+  socketUid: 0, socketGid: 0, socketMode: 0o600)
+  ## A guest with neither a ``runquota`` group nor account: root only.
+
+proc modeOctal*(mode: int): string =
+  ## ``0o750`` -> ``"0750"``, the spelling ``chmod`` and Incus take.
+  "0" & toOct(mode, 3)
+
+proc parseGuestId(field: string): int64 =
+  ## A decimal uid/gid, or -1. No sign, no spaces, no leading ``+``; at most
+  ## ten digits so the conversion cannot overflow.
+  if field.len == 0 or field.len > 10: return -1
+  for c in field:
+    if c notin {'0' .. '9'}: return -1
+  let value = parseBiggestInt(field)
+  if value > MaxGuestId: -1 else: int64(value)
+
+proc parseEntries(what, database, name, output: string;
+                  absentWhenNone: bool): GuestIdLookup =
+  ## The ``name`` entry among ``output``'s lines, in ``group`` format
+  ## (``name:passwd:gid:members``) or ``passwd`` format
+  ## (``name:passwd:uid:gid:gecos:home:shell``). Lines for other names are
+  ## ignored; no line for ``name`` is "absent" when ``absentWhenNone``, else
+  ## a problem; a second line for it, a wrong field count or an id that is
+  ## not a plain decimal in range is refused rather than guessed at.
+  ##
+  ## Leading blanks before an entry are skipped, as glibc's ``nss_files``
+  ## does when it reads ``/etc/group`` and ``/etc/passwd`` (its line parser
+  ## skips leading whitespace), so the account-file fallback sees the same
+  ## entries a client resolving through NSS would. The refusal messages name
+  ## the source and the entry, never the rest of ``output``: a whole account
+  ## file does not belong in an error.
+  let wantFields = if database == "group": 4 else: 7
+  let idField = 2
+  var matches: seq[string] = @[]
+  for raw in output.splitLines():
+    let line = raw.strip(trailing = false, chars = {' ', '\t'}).strip(
+      leading = false, chars = {'\r', '\n'})
+    if line.startsWith(name & ":"):
+      matches.add(line)
+  if matches.len == 0 and absentWhenNone:
+    return GuestIdLookup(found: false, id: -1)
+  if matches.len != 1:
+    return GuestIdLookup(found: false, id: -1, problem: what & " printed " &
+      $matches.len & " entries for '" & name & "', expected 1")
+  let fields = matches[0].split(':')
+  if fields.len != wantFields:
+    return GuestIdLookup(found: false, id: -1, problem: what & " printed a " &
+      "malformed entry (" & $fields.len & " fields, expected " &
+      $wantFields & "): " & matches[0])
+  let id = parseGuestId(fields[idField])
+  if id < 0:
+    return GuestIdLookup(found: false, id: -1, problem: what & " printed " &
+      "an id that is not a decimal in 0.." & $MaxGuestId & ": '" &
+      fields[idField] & "'")
+  GuestIdLookup(found: true, id: id)
+
+proc getentMissing*(exitCode: int; output: string): bool =
+  ## Whether an ``incus exec <c> -- getent ...`` failed because the guest has
+  ## no ``getent`` at all (a minimal image): exit 127, or a non-getent exit
+  ## status whose message says the command was not found. Such a guest
+  ## worked before the lookup existed, so it is answered from the account
+  ## files instead (``parseAccountFile``) rather than failing the create.
+  if exitCode == 127: return true
+  if exitCode in [0, GetentKeyNotFound]: return false
+  let text = output.toLowerAscii()
+  "getent" in text and ("not found" in text or "no such file" in text)
+
+proc parseGetentAnswer*(database, name: string; exitCode: int;
+                        output: string): GuestIdLookup =
+  ## Interpret ``getent <database> <name>`` run in the guest (``database``
+  ## is ``group`` or ``passwd``). Exit 2 is "no such entry". Exit 0 must
+  ## carry exactly one well-formed line for ``name`` (``parseEntries``;
+  ## other lines are ignored, since the capture interleaves stderr). Any
+  ## other exit -- an unknown database, a timeout, or a missing ``getent``
+  ## the caller did not route to ``parseAccountFile`` -- is refused too:
+  ## "could not tell" must not read as "absent", which would hand clients in
+  ## a guest that does have the group a rendezvous they refuse.
+  let what = "getent " & database & " " & name
+  if exitCode == GetentKeyNotFound:
+    return GuestIdLookup(found: false, id: -1)
+  if exitCode != 0:
+    return GuestIdLookup(found: false, id: -1, problem: what &
+      " exited " & $exitCode & " in the guest: " & output.strip())
+  parseEntries(what, database, name, output, absentWhenNone = false)
+
+proc accountFile*(database: string): string =
+  ## The file a guest without ``getent`` keeps ``database`` in.
+  if database == "group": "/etc/group" else: "/etc/passwd"
+
+proc parseAccountFile*(database, name: string; exitCode: int;
+                       output: string): GuestIdLookup =
+  ## Interpret ``cat /etc/group`` or ``cat /etc/passwd`` run in a guest that
+  ## has no ``getent``: no line for ``name`` is "absent", and the entry is
+  ## held to the same rules as a ``getent`` answer. A file that cannot be
+  ## read (``cat`` failing, even for a missing file) is refused: such a
+  ## guest's clients could not resolve the accounts either, but gosti
+  ## cannot tell that from a lookup that merely went wrong.
+  let what = "reading " & accountFile(database) & " for " & name
+  if exitCode != 0:
+    return GuestIdLookup(found: false, id: -1, problem: what &
+      " exited " & $exitCode & " in the guest: " & output.strip())
+  parseEntries(what, database, name, output, absentWhenNone = true)
+
+proc runquotaGuestLayout*(group, account: GuestIdLookup):
+    tuple[layout: RunQuotaGuestLayout, problem: string] =
+  ## The rendezvous layout for a guest whose ``runquota`` group and account
+  ## lookups returned ``group`` and ``account``: single-user with neither,
+  ## shared (``runquota:runquota``, ``0750`` / ``0660``) with both, and a
+  ## problem with only one, or with a lookup that failed.
+  if group.problem.len > 0:
+    return (RunQuotaSingleUserGuestLayout, group.problem)
+  if account.problem.len > 0:
+    return (RunQuotaSingleUserGuestLayout, account.problem)
+  if not group.found and not account.found:
+    return (RunQuotaSingleUserGuestLayout, "")
+  if group.found and account.found:
+    return (RunQuotaGuestLayout(
+      dirUid: account.id, dirGid: group.id, dirMode: 0o750,
+      socketUid: account.id, socketGid: group.id, socketMode: 0o660), "")
+  let (has, lacks) =
+    if group.found: ("a '" & IncusRunQuotaGuestGroup & "' group",
+                     "no '" & IncusRunQuotaGuestAccount & "' account")
+    else: ("a '" & IncusRunQuotaGuestAccount & "' account",
+           "no '" & IncusRunQuotaGuestGroup & "' group")
+  (RunQuotaSingleUserGuestLayout, "the guest has " & has & " but " & lacks &
+    "; RunQuota clients in it would each expect a different owner for " &
+    IncusRunQuotaGuestDir & ". Give the image both (a system group and a " &
+    "system account named runquota, with the users that must lease in the " &
+    "group) or neither")
+
+proc runquotaRendezvousStatArgs*(container: string): seq[string] =
+  ## ``incus exec`` that prints ``<uid>:<gid> <octal mode>`` for the guest
+  ## rendezvous directory, then for its socket, one per line.
+  @["exec", container, "--", "stat", "-c", "%u:%g %a", "--",
+    IncusRunQuotaGuestDir, IncusRunQuotaGuestSocket]
+
+proc runquotaRendezvousProblem*(layout: RunQuotaGuestLayout; exitCode: int;
+                                output: string): string =
+  ## Whether the guest's rendezvous, as ``runquotaRendezvousStatArgs``
+  ## printed it, is the one ``layout`` asked for: "" when the directory and
+  ## the socket both have the layout's owner, group and mode, else a message
+  ## with the expected and the actual value.
+  if exitCode != 0:
+    return "stat of the rendezvous exited " & $exitCode & ": " & output.strip()
+  var lines: seq[string] = @[]
+  for raw in output.splitLines():
+    let line = raw.strip()
+    if line.len > 0: lines.add(line)
+  if lines.len != 2:
+    return "stat of the rendezvous printed " & $lines.len &
+      " lines, expected 2: " & output.strip()
+  let checks = [
+    (IncusRunQuotaGuestDir, layout.dirUid, layout.dirGid, layout.dirMode),
+    (IncusRunQuotaGuestSocket, layout.socketUid, layout.socketGid,
+     layout.socketMode)]
+  for i, (path, uid, gid, mode) in checks:
+    let want = $uid & ":" & $gid & " " & modeOctal(mode)
+    var ok = false
+    let parts = lines[i].split(' ')
+    if parts.len == 2:
+      let ids = parts[0].split(':')
+      try:
+        ok = ids.len == 2 and parseGuestId(ids[0]) == uid and
+          parseGuestId(ids[1]) == gid and
+          parts[1].allCharsInSet({'0' .. '7'}) and
+          parseOctInt(parts[1]) == mode
+      except ValueError:
+        ok = false
+    if not ok:
+      return path & " is " & lines[i] & ", expected " & want
+  ""
+
+proc runquotaGuestDirArgs*(container: string;
+                           layout: RunQuotaGuestLayout): seq[string] =
+  ## ``incus exec`` that creates the guest rendezvous directory with
+  ## ``layout``'s owner and mode. The values are positional parameters, not
+  ## spliced into the script.
+  @["exec", container, "--", "sh", "-c",
+    "mkdir -p \"$1\" && chown \"$2\" \"$1\" && chmod \"$3\" \"$1\"",
+    "gosti-runquota-dir", IncusRunQuotaGuestDir,
+    $layout.dirUid & ":" & $layout.dirGid, modeOctal(layout.dirMode)]
+
 proc runquotaProxyDeviceArgs*(container, hostEndpoint: string;
-                              uid, gid: int64): seq[string] =
+                              uid, gid: int64;
+                              layout = RunQuotaSingleUserGuestLayout):
+    seq[string] =
   ## ``incus config device add`` for the rendezvous proxy. ``bind=container``
-  ## puts the LISTENER in the guest; the guest socket is root's, mode
-  ## ``0600``, inside the ``0700`` directory gosti creates, which is what a
-  ## RunQuota client running as guest root accepts with no ``runquota``
-  ## account in the guest (its single-user rendezvous policy).
+  ## puts the LISTENER in the guest, owned and moded as ``layout`` says (see
+  ## ``RunQuotaGuestLayout``): root's ``0600`` socket in a guest with no
+  ## ``runquota`` group and account, ``runquota:runquota`` ``0660`` in one
+  ## that has both. ``uid`` / ``gid`` are the HOST forwarder's credentials
+  ## (``hostRunQuotaCredentials``) and are independent of the layout: every
+  ## connection, whoever made it inside the guest, reaches the host daemon
+  ## as the container's owner.
   ## https://linuxcontainers.org/incus/docs/main/reference/devices_proxy/
   @["config", "device", "add", container, IncusRunQuotaDevice, "proxy",
     "connect=unix:" & hostEndpoint,
     "listen=unix:" & IncusRunQuotaGuestSocket,
-    "bind=container", "uid=0", "gid=0", "mode=0600",
+    "bind=container", "uid=" & $layout.socketUid,
+    "gid=" & $layout.socketGid, "mode=" & modeOctal(layout.socketMode),
     "security.uid=" & $uid, "security.gid=" & $gid]
 
 when defined(posix):
@@ -1499,32 +1794,88 @@ proc runquotaSpecProblem*(spec: EphemeralIncusSpec): string =
   if spec.shareHostRunQuota and spec.virtualMachine:
     return "shareHostRunQuota forwards a socket into a container; a VM is " &
       "registered instead (registerWithHostRunQuota)"
+  if spec.runquotaHostSocket.len > 0 and not spec.shareHostRunQuota:
+    return "runquotaHostSocket is set without shareHostRunQuota"
   if not spec.shareHostRunQuota:
     return ""
   let endpoint = hostRunQuotaEndpoint()
   if not endpoint.isAbsolute or '\0' in endpoint:
     return "the host RunQuota endpoint '" & endpoint &
       "' (RUNQUOTA_SOCKET) is not an absolute path"
+  if spec.runquotaHostSocket.len > 0:
+    let socketProblem = runquotaHostSocketProblem(spec.runquotaHostSocket,
+                                                  endpoint)
+    if socketProblem.len > 0:
+      return socketProblem
+  # Whichever socket the forwarder will connect to -- one the caller named,
+  # or the endpoint by default -- is only what it claims to be if nobody
+  # else can put entries in its directory. Both forms are judged alike.
+  let trustProblem = runquotaHostSocketTrustProblem(
+    spec.effectiveRunQuotaHostSocket())
+  if trustProblem.len > 0:
+    return trustProblem
   runquotaSessionProblem(effectiveRunQuotaSession(spec))
 
-proc attachHostRunQuota(b: IncusBackend, name: string) =
-  ## After the first start: create the guest rendezvous directory, add the
-  ## proxy device, and prove its listener is there. A guest that already has
-  ## something at the rendezvous (a daemon of its own) fails the add, and
-  ## the create with it: a container whose builds would lease elsewhere is
-  ## exactly what this capability exists to prevent.
+proc runquotaHostSocketWarning*(spec: EphemeralIncusSpec): string =
+  ## A warning for a create whose host socket does not exist yet, or "".
+  ## The create still goes ahead (the daemon may start, or the class may be
+  ## declared, later), but until then every build in the container fails to
+  ## reach a daemon and RunQuota's client runs it unleased, so the operator
+  ## is told which socket is missing. The backend does not print it: the
+  ## caller emits it through its own log (the CLI's ``logEvent``, so
+  ## ``--log-format json`` gets a JSON event), as for every other event of a
+  ## create.
+  if not spec.shareHostRunQuota: return ""
+  let socket = spec.effectiveRunQuotaHostSocket()
+  if runquotaHostSocketMissing(socket):
+    "the host RunQuota socket " & socket & " does not exist; until a " &
+      "daemon serves it, builds in the container cannot reach RunQuota and " &
+      "run unleased"
+  else: ""
+
+proc attachHostRunQuota(b: IncusBackend, name: string;
+                        spec: EphemeralIncusSpec) =
+  ## After the first start: resolve the guest's ``runquota`` group and
+  ## account (``runquotaGuestLayout``), create the guest rendezvous directory
+  ## for them, add the proxy device, and prove its listener is there. A
+  ## guest with only one of the two, or whose lookup cannot be read, fails
+  ## the create. A guest that already has something at the rendezvous (a
+  ## daemon of its own) fails the add, and the create with it: a container
+  ## whose builds would lease elsewhere is exactly what this capability
+  ## exists to prevent.
   b.awaitExecReady(name, "the RunQuota rendezvous")
-  let dir = b.runIncus(@["exec", name, "--", "sh", "-c",
-    "mkdir -p \"$1\" && chown 0:0 \"$1\" && chmod 0700 \"$1\"",
-    "gosti-runquota-dir", IncusRunQuotaGuestDir], timeoutSec = 60)
+  proc lookup(database, key: string): GuestIdLookup =
+    let r = b.runIncus(@["exec", name, "--", "getent", database, key],
+                       timeoutSec = 60)
+    if not getentMissing(r.exitCode, r.stdout):
+      return parseGetentAnswer(database, key, r.exitCode, r.stdout)
+    # A minimal guest with no getent: the account files hold the answer.
+    let f = b.runIncus(@["exec", name, "--", "cat", accountFile(database)],
+                       timeoutSec = 60)
+    parseAccountFile(database, key, f.exitCode, f.stdout)
+  let (layout, layoutProblem) = runquotaGuestLayout(
+    lookup("group", IncusRunQuotaGuestGroup),
+    lookup("passwd", IncusRunQuotaGuestAccount))
+  if layoutProblem.len > 0:
+    raise newGostiError($b.id, lpStartup,
+      "cannot lay out the RunQuota rendezvous in " & name & ": " &
+      layoutProblem)
+  let dir = b.runIncus(runquotaGuestDirArgs(name, layout), timeoutSec = 60)
   if dir.exitCode != 0:
     raise newGostiError($b.id, lpStartup,
       "creating " & IncusRunQuotaGuestDir & " in " & name & " failed (exit " &
       $dir.exitCode & "): " & dir.stdout)
-  let endpoint = hostRunQuotaEndpoint()
+  let endpoint = spec.effectiveRunQuotaHostSocket()
+  # A class socket sits in the shared endpoint's directory, so the gid that
+  # searches that directory is the same for both. The forwarder holds that
+  # ONE gid and no supplementary groups, so a class socket it can connect to
+  # must admit this uid with that gid: owned by this uid, or in the
+  # rendezvous group with ``0660``, or ``0666``. A class socket whose group
+  # is some other group (one this process is also a member of) refuses the
+  # forwarder even though this process itself could connect.
   let creds = hostRunQuotaCredentials(endpoint)
   let add = b.runIncus(runquotaProxyDeviceArgs(name, endpoint, creds.uid,
-                                               creds.gid),
+                                               creds.gid, layout),
                        timeoutSec = incusConfigTimeoutSec())
   if add.exitCode != 0:
     raise newGostiError($b.id, lpStartup,
@@ -1538,6 +1889,12 @@ proc attachHostRunQuota(b: IncusBackend, name: string) =
       "the RunQuota rendezvous " & IncusRunQuotaGuestSocket & " is not a " &
       "socket in " & name & " after the proxy device was added (exit " &
       $probe.exitCode & ")")
+  let st = b.runIncus(runquotaRendezvousStatArgs(name), timeoutSec = 60)
+  let mismatch = runquotaRendezvousProblem(layout, st.exitCode, st.stdout)
+  if mismatch.len > 0:
+    raise newGostiError($b.id, lpStartup,
+      "the RunQuota rendezvous in " & name & " is not laid out as created: " &
+      mismatch)
 
 proc resolveHostNixBinDir*(client: string): string =
   ## Resolve the host Nix client into the ``/nix/store`` directory that holds
@@ -1873,7 +2230,7 @@ proc provisionEphemeralClone*(b: IncusBackend,
       if spec.shareHostNixStore:
         b.installSharedNixClient(spec.name, nixBinDir)
       if spec.shareHostRunQuota:
-        b.attachHostRunQuota(spec.name)
+        b.attachHostRunQuota(spec.name, spec)
   except CatchableError as e:
     discard b.deleteContainer(spec.name)
     if holding:

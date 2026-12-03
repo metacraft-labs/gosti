@@ -14,11 +14,23 @@
     # isonim owns the Nim toolchain (nim 2.2.4, node, just, …) via its dev
     # shell, and its nixpkgs/flake-utils pins are reused so versions match the
     # rest of the framework byte-for-byte.
-    isonim.url = "github:metacraft-labs/isonim/dev";
+    #
+    # isonim and isonim-docs follow `agents`: the revisions the site's tests
+    # need (isonim/testing/legacy_api_gate, and the isonim-docs framework that
+    # pairs with that isonim) are not on either `dev` yet. Return both to
+    # `dev` once they promote `agents`.
+    #
+    # Fetched with the git fetcher and `submodules=1` on purpose. The isonim
+    # tree holds a submodule gitlink (`src/isonim/layout/yoga`), and a
+    # `github:` input hashes a tree with an unfetched gitlink differently
+    # across Nix versions, so a lock written by one version fails with a NAR
+    # hash mismatch on another. Fetching the submodules makes the hash the
+    # same in every Nix version.
+    isonim.url = "git+https://github.com/metacraft-labs/isonim?ref=agents&submodules=1";
 
     # The static-site framework this site consumes. Its isonim follows ours so
     # there is exactly one isonim in the closure.
-    isonim-docs.url = "github:metacraft-labs/isonim-docs/dev";
+    isonim-docs.url = "github:metacraft-labs/isonim-docs/agents";
     isonim-docs.inputs.isonim.follows = "isonim";
 
     # Shared Nim libraries the framework/isonim source depends on. Consumed as

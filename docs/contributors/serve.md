@@ -70,7 +70,7 @@ runs. The allowlist is the argv the daemon's real clients send:
 | Subcommand | Options admitted | Notes |
 | --- | --- | --- |
 | `provision` | `--backend noop`, `--baseline`, `--log-format` | the provider's noop test recipe only |
-| `run --ephemeral` | `--keep`, `--backend`, `--baseline`, `--guest`, `--base-image`, `--source-image`, `--incus-profile`, `--incus-security-nesting`, `--incus-nested-kvm`, `--incus-share-host-nix-store`, `--incus-reprobuild-store`, `--incus-reprobuild-store-guest-path`, `--cpus`, `--memory-mb`, `--uefi-loader`, `--uefi-nvram-template`, `--ephemeral-prefix`, `--timeout-sec`, `--log-format`; a guest command after `--` | `--ephemeral` is required. UEFI paths must resolve, after symlinks, to a regular file under `/nix/store/` or `/usr/share/`. Images, profiles and the reprobuild store: see "Image roots and Incus profiles" below. `--ephemeral-prefix` must be a plain name |
+| `run --ephemeral` | `--keep`, `--backend`, `--baseline`, `--guest`, `--base-image`, `--source-image`, `--incus-profile`, `--incus-security-nesting`, `--incus-nested-kvm`, `--incus-share-host-nix-store`, `--incus-reprobuild-store`, `--incus-reprobuild-store-guest-path`, `--incus-share-host-runquota`, `--incus-runquota-session`, `--incus-runquota-host-socket`, `--cpus`, `--memory-mb`, `--uefi-loader`, `--uefi-nvram-template`, `--ephemeral-prefix`, `--timeout-sec`, `--log-format`; a guest command after `--` | `--ephemeral` is required. UEFI paths must resolve, after symlinks, to a regular file under `/nix/store/` or `/usr/share/`. Images, profiles and the reprobuild store: see "Image roots and Incus profiles" below. The host RunQuota options: see "The host RunQuota daemon in a container" below. `--ephemeral-prefix` must be a plain name |
 | `ephemeral-destroy` | `--backend`, `--baseline`, `--log-format` | |
 | `ephemeral-label` | `--backend`, `--baseline`, `--label`, `--log-format` | |
 | `ephemeral-list` | `--backend`, `--name`, `--label`, `--log-format` | |
@@ -191,9 +191,10 @@ a flag replaces the variable, the two are never merged):
 | `--allow-image-root <dir>` | `GOSTI_SERVE_ALLOW_IMAGE_ROOTS` (a `PATH`-style list) | none: **the location is not bounded** (any readable file that passes the format and reference checks) |
 | `--allow-incus-profile <name>` | `GOSTI_SERVE_ALLOW_INCUS_PROFILES` (comma-separated) | `default` |
 | `--allow-incus-reprobuild-store <dir>` | `GOSTI_SERVE_ALLOW_INCUS_REPROBUILD_STORES` (a `PATH`-style list) | `/var/lib/reprobuild/shared-store` |
+| `--allow-runquota-class <class>` | `GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES` (comma-separated) | none: only the RunQuota daemon's shared endpoint, no class socket |
 
 A root or a reprobuild store must be absolute with no `..`. A profile name may not contain spaces,
-`,`, `/`, `\` or NUL. A malformed value stops the daemon at startup, with exit
+`,`, `/`, `\` or NUL. A RunQuota class is 1 to 64 ASCII letters, digits, `_` or `-`. A malformed value stops the daemon at startup, with exit
 code 2. The daemon logs the effective allowlists once it is listening
 (`exec policy: image roots …; incus profiles …`). With no roots, the line says
 so explicitly (`image roots NOT SET …`), so an operator reading the journal
@@ -247,6 +248,46 @@ against metacraft-labs/nixos-modules at `be58b2e`:
   `/storage/iso`. nixos-modules' `checks/gosti-serve-win-libvirt.nix`, which
   mirrors that host's wiring, already lists the golden directory in the serve
   unit's `readOnlyPaths`.
+
+**The host RunQuota daemon in a container.** A CI container's builds can
+lease CPU and memory from the host's RunQuota daemon
+(`--incus-share-host-runquota`; see the Incus backend notes). The switch
+fixes the forwarder's identity (the daemon user's own uid), so only its two
+values are checked, against fixed rules rather than an operator allowlist:
+
+- `--incus-runquota-session <group>` must be a RunQuota session group name
+  (1 to 128 bytes, no control characters) and may not start with `-`, since
+  the worker passes it to `incus config set` as an argument of its own.
+- `--incus-runquota-host-socket <path>` must be, verbatim, the daemon's
+  RunQuota endpoint (`RUNQUOTA_SOCKET` in the serve daemon's environment,
+  which its workers inherit, else `/run/runquota/runquotad.sock`) or a
+  class socket beside it: `class-<class>.sock` in the same directory, the
+  class 1 to 64 ASCII letters, digits, `_` or `-`. Nothing is normalised or
+  resolved.
+- A class socket's class must be on the operator's
+  `--allow-runquota-class` list, which is empty by default: a class socket
+  puts every build in the container into a reservation whose claimants the
+  operator decides, so a caller may not choose one. A host that reserves a
+  `ci` class opts in with `--allow-runquota-class ci` (or
+  `GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES=ci` in the unit's environment), and a
+  provider then passes `/run/runquota/class-ci.sock`.
+- The text rule confines the socket to the rendezvous directory, which
+  holds only while nobody but the RunQuota daemon can put entries there. So
+  the directory is checked as RunQuota checks it, not assumed: looked at with
+  `lstat` (a symlinked directory is refused), it must be owned by root, by
+  the RunQuota daemon's account (`RUNQUOTA_ENDPOINT_OWNER_UID` when set,
+  else the `runquota` account when the host has one) or by the serve user
+  (RunQuota's private scope), and must not be group- or world-writable.
+  Whatever sits at the socket's path must be a socket, not a symlink. A
+  path with nothing there yet is accepted (the create prints a warning
+  naming it): the forwarder's connect then fails like any RunQuota
+  client's. The directory's ancestors are not checked, as RunQuota does not
+  check its endpoint's: the precondition is that no ancestor of the endpoint
+  is writable by another user unless it carries the sticky bit (`/run` and
+  `/tmp`, for example), or that user could replace the directory itself.
+
+Every occurrence of either option is checked. The VM registration flags
+(`--incus-vm`, `--incus-register-host-runquota`) are not admitted.
 
 **User-data** reaches a worker only as the request's inline `userData` bytes.
 The daemon writes them to a fresh `0600` file it names itself and inserts

@@ -49,6 +49,18 @@
 ##     reprobuild-store allowlist (``DefaultIncusReprobuildStores`` unless
 ##     configured): it is mounted read-write into the guest.
 ##
+## The host RunQuota options of a CI container (``--incus-share-host-runquota``
+## and its two values, ``runquotaReason``): the session group must be a
+## RunQuota group name that is not an option, and the host socket the guest's
+## rendezvous forwards to must be, verbatim, the daemon's own endpoint or a
+## class socket beside it (``runquota_rendezvous.runquotaHostSocketProblem``)
+## whose class is on the operator's class allowlist (EMPTY by default, so
+## only the shared endpoint is reachable until the operator names a class),
+## in a rendezvous directory nobody but root or the RunQuota daemon's account
+## can write, with no symlink at the path
+## (``runquotaHostSocketTrustProblem``). So a caller can never have the
+## forwarder proxy any other socket on the daemon host.
+##
 ## All host paths go through one check, ``hostPathReason``.
 ##
 ## The check mirrors the worker's own parser rather than matching strings:
@@ -70,6 +82,7 @@
 ## on the command line.
 
 import std/[os, strutils]
+import ../runquota_rendezvous
 when defined(posix):
   import std/posix
 
@@ -107,7 +120,17 @@ const
     ("--incus-nested-kvm", fkSwitch),
     ("--incus-share-host-nix-store", fkSwitch),
     ("--incus-reprobuild-store", fkValue),
-    ("--incus-reprobuild-store-guest-path", fkValue), ("--cpus", fkValue),
+    ("--incus-reprobuild-store-guest-path", fkValue),
+    # The container's builds lease from the host RunQuota daemon. The switch
+    # fixes everything about the forwarder's identity (gosti's own uid), so
+    # only the two values need a rule (``runquotaReason``). The VM
+    # registration flags (``--incus-vm``, ``--incus-register-host-runquota``)
+    # are not admitted: they start a holder process on the daemon host.
+    ("--incus-share-host-runquota", fkSwitch),
+    ("--incus-runquota-session", fkValue),
+    ("--incus-runquota-host-socket", fkValue),
+    ("--incus-cpu-idle", fkSwitch), ("--incus-memory-low-mb", fkValue),
+    ("--cpus", fkValue),
     ("--memory-mb", fkValue), ("--disk-gb", fkValue),
     ("--uefi-loader", fkValue), ("--uefi-nvram-template", fkValue),
     ("--ephemeral-prefix", fkValue),
@@ -677,6 +700,13 @@ type
     incusReprobuildStores*: seq[string]
       ## Exact host directories ``--incus-reprobuild-store`` may name. EMPTY
       ## ⇒ ``DefaultIncusReprobuildStores``.
+    runquotaClasses*: seq[string]
+      ## RunQuota classes whose socket (``class-<class>.sock`` beside the
+      ## daemon's endpoint) ``--incus-runquota-host-socket`` may name. EMPTY
+      ## ⇒ ``DefaultRunQuotaClasses``, which is none: only the shared
+      ## endpoint. A class socket puts every build in the container into a
+      ## class whose reservation the operator decides who may claim, so a
+      ## caller may not pick one the operator did not.
 
   ImageKind* = enum
     ## How a backend reads ``--source-image`` / ``--base-image``.
@@ -706,6 +736,12 @@ const
     ## READ-WRITE into a guest, so a caller may never choose it freely; a host
     ## whose CAS lives elsewhere names it with
     ## ``--allow-incus-reprobuild-store``.
+
+  DefaultRunQuotaClasses*: array[0, string] = []
+    ## The classes a remote caller may reach when the operator configured
+    ## none: no class socket, only the daemon's shared endpoint. A host that
+    ## reserves capacity for its CI opts in with ``gosti serve
+    ## --allow-runquota-class ci``.
 
   ImageFlags* = ["--base-image", "--source-image"]
 
@@ -816,6 +852,60 @@ proc reprobuildStoreReason*(dir: string, pc: ExecPolicyConfig): string =
     "(allowed on this host: " & allowed.join(", ") & "; see serve " &
     "--allow-incus-reprobuild-store)"
 
+proc runquotaSessionReason*(group: string): string =
+  ## "" when ``--incus-runquota-session group`` may be forwarded. RunQuota's
+  ## own rule (at most 128 bytes, no control characters), not empty (the
+  ## worker's parser refuses that too), and no leading ``-``: the worker
+  ## hands the name to ``incus config set <container> <key> <value>`` as its
+  ## own argument, where incus would read ``-x`` as an option.
+  if group.len == 0:
+    return "--incus-runquota-session is empty"
+  let problem = runquotaSessionProblem(group)
+  if problem.len > 0:
+    return "--incus-runquota-session: " & problem
+  if group[0] == '-':
+    return "--incus-runquota-session '" & group & "' may not start with '-'"
+  ""
+
+proc runquotaHostSocketReason*(path: string,
+                               pc: ExecPolicyConfig = ExecPolicyConfig()):
+                              string =
+  ## "" when ``--incus-runquota-host-socket path`` may be forwarded: the
+  ## daemon's endpoint, or the socket of a class on the operator's
+  ## allowlist beside it, verbatim, in a rendezvous directory no other user
+  ## can write. The endpoint is the daemon's own (``RUNQUOTA_SOCKET``, else
+  ## the provisioned path), which is the one its workers inherit and
+  ## forward for.
+  let endpoint = hostRunQuotaEndpoint()
+  let problem = runquotaHostSocketProblem(path, endpoint)
+  if problem.len > 0:
+    return "--incus-runquota-host-socket: " & problem
+  let className = runquotaClassOfSocket(path, endpoint)
+  if className.len > 0:
+    let allowed =
+      if pc.runquotaClasses.len > 0: pc.runquotaClasses
+      else: @DefaultRunQuotaClasses
+    if className notin allowed:
+      return "--incus-runquota-host-socket '" & path & "': RunQuota class '" &
+        className & "' is not allowed via serve (allowed on this host: " &
+        (if allowed.len > 0: allowed.join(", ") else: "none") &
+        "; see serve --allow-runquota-class)"
+  let trust = runquotaHostSocketTrustProblem(path)
+  if trust.len > 0:
+    return "--incus-runquota-host-socket: " & trust
+  ""
+
+proc runquotaReason(parsed: ParsedArgv, pc: ExecPolicyConfig): string =
+  ## Every occurrence of the host RunQuota values, not only the last one the
+  ## worker keeps.
+  for g in parsed.valuesOf("--incus-runquota-session"):
+    let reason = runquotaSessionReason(g)
+    if reason.len > 0: return reason
+  for p in parsed.valuesOf("--incus-runquota-host-socket"):
+    let reason = runquotaHostSocketReason(p, pc)
+    if reason.len > 0: return reason
+  ""
+
 proc commonReason(parsed: ParsedArgv): string =
   ## Checks every admitted subcommand shares (run after ``parseAgainst``).
   ##
@@ -917,6 +1007,8 @@ proc hostResourceReason(sub: string, parsed: ParsedArgv,
   ##   path read by libvirt;
   ## * ``--incus-profile``: on the operator's allowlist, whatever the backend.
   ## * ``--incus-reprobuild-store``: on the operator's allowlist, verbatim.
+  ## * ``--incus-runquota-session`` / ``--incus-runquota-host-socket``:
+  ##   ``runquotaReason``.
   for flag in ["--uefi-loader", "--uefi-nvram-template"]:
     for p in parsed.valuesOf(flag):
       let reason = firmwarePathReason(flag, p)
@@ -933,7 +1025,7 @@ proc hostResourceReason(sub: string, parsed: ParsedArgv,
   for d in parsed.valuesOf("--incus-reprobuild-store"):
     let reason = reprobuildStoreReason(d, pc)
     if reason.len > 0: return reason
-  ""
+  runquotaReason(parsed, pc)
 
 proc gostiExecPolicy*(argv: seq[string],
                       pc: ExecPolicyConfig = ExecPolicyConfig()): string

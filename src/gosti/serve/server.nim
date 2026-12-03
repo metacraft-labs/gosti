@@ -114,6 +114,11 @@ type
                                   ## the exact ``--incus-reprobuild-store``
                                   ## directories admitted. Empty ⇒
                                   ## ``DefaultIncusReprobuildStores``.
+    allowRunquotaClasses*: seq[string] ## ``serve
+                                  ## --allow-runquota-class <class>``: the
+                                  ## RunQuota classes whose socket
+                                  ## ``--incus-runquota-host-socket`` may
+                                  ## name. Empty ⇒ none (only the endpoint).
 
   ServeContext = ref object
     ## Shared across the acceptor and every worker thread by reference. ``cfg``,
@@ -688,7 +693,8 @@ proc handleExec(ctx: ServeContext, client: Socket, req: HttpRequest,
     else: gostiExecPolicy(parsed.argv, ExecPolicyConfig(
       imageRoots: ctx.cfg.allowImageRoots,
       incusProfiles: ctx.cfg.allowIncusProfiles,
-      incusReprobuildStores: ctx.cfg.allowIncusReprobuildStores))
+      incusReprobuildStores: ctx.cfg.allowIncusReprobuildStores,
+      runquotaClasses: ctx.cfg.allowRunquotaClasses))
   if refusal.len > 0:
     daemonLog(ctx, "403 exec refused: " & refusal)
     client.sendResponse(403, $(%*{"error": "exec refused by serve policy: " &
@@ -1251,7 +1257,11 @@ proc runServe*(cfg: ServeConfig) =
       "; incus reprobuild stores " &
       (if cfg.allowIncusReprobuildStores.len > 0:
          cfg.allowIncusReprobuildStores.join(", ")
-       else: DefaultIncusReprobuildStores.join(", ")))
+       else: DefaultIncusReprobuildStores.join(", ")) &
+      "; runquota classes " &
+      (if cfg.allowRunquotaClasses.len > 0:
+         cfg.allowRunquotaClasses.join(", ")
+       else: "none (only the shared endpoint)"))
   if ctx.keyId.len > 0:
     # The keyId is the non-secret identity to ENROLL centrally (operator step).
     daemonLog(ctx, "identity keyId " & ctx.keyId &

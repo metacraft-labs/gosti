@@ -75,16 +75,18 @@
 #   GOSTI_RUNNER_DOCKER   bake nested Docker (HR1)  (default: off; set =1)
 #   GOSTI_RUNNER_KVM      bake nested KVM (HR2)     (default: off; set =1)
 #   GOSTI_RUNNER_RECIPE_REVISION
-#                       image recipe revision property (default: linux-x64-runner-v2)
+#                       image recipe revision property (default: linux-x64-runner-v3)
 #   GOSTI_RUNNER_REPRO    bake the `repro` CLI      (default: off; set =1 only
 #                                                 under REPRO BAKE's conditions)
-#   GOSTI_REPRO_PIN       reprobuild rev to build   (default: resolved from
-#                       repro-portable from       nixos-modules/flake.lock —
-#                                                 the single source of truth)
+#   GOSTI_REPRO_PIN       reprobuild rev to build   (default: pins/reprobuild.json
+#                       repro-portable from       at the metacraft-github-actions
+#                                                 rev nixos-modules/flake.lock locks)
 #   GOSTI_REPRO_BUNDLE    pre-built repro-portable  (default: nix-built on host
 #                       self-extractor on host    from the pin)
-#   GOSTI_NIXOS_MODULES_LOCK  path to the pinning   (default: ../../../nixos-modules
-#                       nixos-modules flake.lock  /flake.lock relative to script)
+#   GOSTI_NIXOS_MODULES_LOCK  nixos-modules         (default: ../../../nixos-modules
+#                       flake.lock whose          /flake.lock relative to script)
+#                       metacraft-github-actions
+#                       node selects the pin
 #
 # REPRO BAKE (HR-REPRO): OFF BY DEFAULT. When enabled, the ephemeral Linux
 # runner ships the pinned `repro` CLI pre-installed on PATH so CI jobs get it
@@ -113,9 +115,10 @@
 # per job) we must NEVER pay that ~50 s per job, so this script PRE-WARMS the
 # extraction AT BAKE TIME as the runner user: the extracted closure lands in
 # /home/<user>/.cache/tmpx-<hash> and is baked into the published image, so
-# every per-job first run hits the warm cache. The pin is resolved from
-# nixos-modules/flake.lock (the reprobuild node rev) so the runner image and the
-# nix hosts install byte-identical `repro` from ONE source of truth.
+# every per-job first run hits the warm cache. The pin is the organisation's
+# pins/reprobuild.json, at the metacraft-github-actions rev nixos-modules/
+# flake.lock locks, so the runner image and the nix hosts install
+# byte-identical `repro` from ONE source of truth.
 #
 # IM4 note: the cache path MUST match GARM's Linux install template, which
 # looks for a cached runner at exactly `/home/<RunnerUsername>/actions-runner`
@@ -175,17 +178,17 @@ DOCKER_VERSION="${GOSTI_DOCKER_VERSION:-27.5.1}"
 # the same egress + apt seam as HR1, so GOSTI_RUNNER_DOCKER=1 GOSTI_RUNNER_KVM=1
 # bakes BOTH into one image (the `incus-nested` prod class needs both).
 KVM="${GOSTI_RUNNER_KVM:-}"
-RECIPE_REVISION="${GOSTI_RUNNER_RECIPE_REVISION:-linux-x64-runner-v2}"
+RECIPE_REVISION="${GOSTI_RUNNER_RECIPE_REVISION:-linux-x64-runner-v3}"
 # HR-REPRO (repro CLI bake): OFF by default -- see REPRO BAKE in the header for
 # why, and for the check a bundle must pass before GOSTI_RUNNER_REPRO=1 is set.
-# The pin is resolved from nixos-modules' flake.lock unless GOSTI_REPRO_PIN pins
+# The pin is resolved through nixos-modules' flake.lock unless GOSTI_REPRO_PIN pins
 # a reprobuild rev explicitly; a pre-built bundle can be supplied via
 # GOSTI_REPRO_BUNDLE (host path) to skip the nix build. Any value other than 0
 # (or empty) enables the bake.
 REPRO="${GOSTI_RUNNER_REPRO:-0}"
 REPRO_PIN="${GOSTI_REPRO_PIN:-}"
 REPRO_BUNDLE="${GOSTI_REPRO_BUNDLE:-}"
-# nixos-modules is the single source of truth for the reprobuild pin. Default to
+# nixos-modules' lock selects the reprobuild pin (resolve_repro_pin). Default to
 # the sibling checkout in this multi-repo workspace (…/infra and …/nixos-modules
 # are siblings; this recipe lives at gosti/guest-recipes/linux-x64-runner).
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -343,15 +346,17 @@ teardown_build_egress() {
 }
 
 # HR-REPRO helpers ────────────────────────────────────────────────────────────
-# Resolve the reprobuild rev to build `repro-portable` from. nixos-modules'
-# flake.lock is the SINGLE source of truth (its `reprobuild` node rev). An
-# explicit GOSTI_REPRO_PIN overrides it (e.g. to test an unlanded rev). We resolve
-# a concrete rev — rather than build `github:…/reprobuild#repro-portable` at a
-# floating branch — so the runner image and the nix fleet install byte-identical
-# `repro` from the same commit. nixos-modules does NOT re-export repro-portable
-# (its mcl-reprobuild module installs the NATIVE package for nix hosts only), so
-# we build the `repro-portable` output straight from the reprobuild flake AT the
-# rev nixos-modules pins.
+# Resolve the reprobuild rev to build `repro-portable` from: the organisation
+# pin, `pins/reprobuild.json` in metacraft-github-actions, at the revision
+# nixos-modules' flake.lock locks its `metacraft-github-actions` input to. That
+# is the pin set nixos-modules itself builds Reprobuild from (its `pins` output);
+# its lock has no `reprobuild` node. An explicit GOSTI_REPRO_PIN overrides it
+# (e.g. to test an unlanded rev). We resolve a concrete rev — rather than build
+# `github:…/reprobuild#repro-portable` at a floating branch — so the runner
+# image and the nix fleet install byte-identical `repro` from the same commit.
+# nixos-modules does NOT re-export repro-portable (its mcl-reprobuild module
+# installs the NATIVE package for nix hosts only), so we build the
+# `repro-portable` output straight from the reprobuild flake AT the pinned rev.
 resolve_repro_pin() {
   if [ -n "$REPRO_PIN" ]; then
     log "HR-REPRO: using explicit reprobuild pin GOSTI_REPRO_PIN=${REPRO_PIN}"
@@ -362,25 +367,34 @@ resolve_repro_pin() {
     echo "  (set GOSTI_NIXOS_MODULES_LOCK to its path, or GOSTI_REPRO_PIN to a reprobuild rev)" >&2
     exit 1
   fi
-  # Pull the reprobuild node's locked rev out of the lock JSON. Prefer python3
-  # (present on the host); fall back to a grep/sed extraction.
-  if command -v python3 >/dev/null 2>&1; then
-    REPRO_PIN="$(python3 - "$NIXOS_MODULES_LOCK" <<'PY'
-import json, sys
-lock = json.load(open(sys.argv[1]))
-node = lock["nodes"]["reprobuild"]["locked"]
-assert node["type"] == "github" and node["repo"] == "reprobuild", node
-print(node["rev"])
-PY
-)"
-  else
-    REPRO_PIN="$(grep -A6 '"reprobuild"' "$NIXOS_MODULES_LOCK" | sed -n 's/.*"rev": *"\([0-9a-f]\{40\}\)".*/\1/p' | head -1)"
-  fi
-  if [ -z "$REPRO_PIN" ]; then
-    echo "[build-runner-image] HR-REPRO: could not resolve reprobuild rev from ${NIXOS_MODULES_LOCK}" >&2
+  if ! command -v nix >/dev/null 2>&1; then
+    echo "[build-runner-image] HR-REPRO: nix not found on the host — cannot read the reprobuild pin." >&2
+    echo "  Set GOSTI_REPRO_PIN to a reprobuild rev, or GOSTI_RUNNER_REPRO=0 to skip the repro bake." >&2
     exit 1
   fi
-  log "HR-REPRO: resolved reprobuild pin ${REPRO_PIN} from nixos-modules/flake.lock (single source of truth)"
+  # The lock's metacraft-github-actions node is a locked github ref (rev and
+  # narHash), so reading its pin set is a pure fetch of that one small flake.
+  local lock_abs
+  lock_abs="$(cd "$(dirname "$NIXOS_MODULES_LOCK")" && pwd)/$(basename "$NIXOS_MODULES_LOCK")"
+  REPRO_PIN="$(GOSTI_PIN_LOCK="$lock_abs" nix eval --raw --impure \
+    --extra-experimental-features 'nix-command flakes' --expr '
+      let
+        lock = builtins.fromJSON (builtins.readFile (/. + builtins.getEnv "GOSTI_PIN_LOCK"));
+        name = lock.nodes.${lock.root}.inputs."metacraft-github-actions";
+        node = lock.nodes.${name}.locked;
+        pins = (builtins.getFlake
+          "github:${node.owner}/${node.repo}/${node.rev}?narHash=${node.narHash}").pins;
+        pin = pins.reprobuild;
+      in
+      assert node.type == "github" && node.owner == "metacraft-labs"
+        && node.repo == "metacraft-github-actions";
+      assert pin.owner == "metacraft-labs" && pin.repo == "reprobuild";
+      pin.rev')" || REPRO_PIN=""
+  if [ -z "$REPRO_PIN" ]; then
+    echo "[build-runner-image] HR-REPRO: could not resolve the reprobuild pin through ${NIXOS_MODULES_LOCK}" >&2
+    exit 1
+  fi
+  log "HR-REPRO: resolved reprobuild pin ${REPRO_PIN} from pins/reprobuild.json (metacraft-github-actions, as locked by nixos-modules/flake.lock)"
 }
 
 # Build the self-extracting `repro-portable` bundle on the HOST (the build
@@ -725,13 +739,34 @@ OOMPOLICY
   systemd-analyze cat-config systemd/system.conf | grep -qx 'DefaultOOMPolicy=continue'
 "
 
-# 4. Create the unprivileged runner user with passwordless sudo.
-log "creating '${RUNNER_USER}' user with passwordless sudo"
+# 4. Create the unprivileged runner user with passwordless sudo, and the
+#    `runquota` system group and account, with the runner user in the group.
+#
+#    WHY THE RUNQUOTA GROUP AND ACCOUNT. A per-job container made with gosti's
+#    `--incus-share-host-runquota` reaches the host's RunQuota daemon through
+#    a socket gosti creates at /run/runquota/runquotad.sock in the guest. Jobs
+#    run as '${RUNNER_USER}', not root. A RunQuota client lets a non-root user
+#    connect only through the shared rendezvous: a group named `runquota` that
+#    the user is in, and a /run/runquota owned by the `runquota` account. So
+#    the image carries both, and gosti, seeing them in the guest, makes the
+#    directory runquota:runquota 0750 and the socket runquota:runquota 0660.
+#    Without them only root could lease, and a job's builds would run
+#    unbounded. The account is a system account with no home and no login
+#    shell; it owns the rendezvous and runs nothing. Ids are left to the
+#    system (gosti resolves them in each guest), so nothing here has to agree
+#    with the host. Each line is a no-op on a rebuild from a base that
+#    already has it.
+log "creating '${RUNNER_USER}' user with passwordless sudo, and the runquota group"
 "${INCUS[@]}" exec "$BLD" -- sh -c "
   set -e
   id ${RUNNER_USER} >/dev/null 2>&1 || useradd -m -s /bin/bash ${RUNNER_USER}
   echo '${RUNNER_USER} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-${RUNNER_USER}
   chmod 440 /etc/sudoers.d/90-${RUNNER_USER}
+  getent group runquota >/dev/null 2>&1 || groupadd --system runquota
+  getent passwd runquota >/dev/null 2>&1 || useradd --system --no-create-home \
+    --home-dir /nonexistent --gid runquota --shell /usr/sbin/nologin runquota
+  usermod -aG runquota ${RUNNER_USER}
+  id -nG ${RUNNER_USER} | tr ' ' '\\n' | grep -qx runquota
 "
 
 # 5. Stage the actions-runner into the image cache. The tarball is STREAMED in

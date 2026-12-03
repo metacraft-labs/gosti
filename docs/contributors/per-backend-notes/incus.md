@@ -170,11 +170,20 @@ instead of running unbounded or under a daemon of their own. After the first
 start (a guest init that mounts a fresh `/run` would otherwise hide the
 listener) and before the create returns, gosti:
 
-1. creates `/run/runquota` in the guest, root-owned, mode `0700`;
-2. adds the `proxy` device `runquota`: `connect=unix:<host endpoint>`
-   `listen=unix:/run/runquota/runquotad.sock` `bind=container uid=0 gid=0`
-   `mode=0600 security.uid=<gosti's euid> security.gid=<gid>`;
-3. proves `/run/runquota/runquotad.sock` is a socket in the guest.
+1. looks up the guest's `runquota` group and `runquota` account
+   (`getent group runquota`, `getent passwd runquota`, run in the guest; in a
+   guest with no `getent`, by reading `/etc/group` and `/etc/passwd`);
+2. creates `/run/runquota` in the guest: root-owned, mode `0700` in a guest
+   with neither; owned by the `runquota` account and group, mode `0750`, in
+   a guest with both;
+3. adds the `proxy` device `runquota`: `connect=unix:<host endpoint>`
+   `listen=unix:/run/runquota/runquotad.sock` `bind=container`
+   `uid=<owner> gid=<group> mode=<mode>` `security.uid=<gosti's euid>`
+   `security.gid=<gid>`, where the guest socket is `uid=0 gid=0 mode=0600`
+   in a guest with neither and the `runquota` account and group with
+   `mode=0660` in a guest with both;
+4. proves `/run/runquota/runquotad.sock` is a socket in the guest, and that
+   it and the directory have the owners and modes of steps 2 and 3.
 
 The host endpoint is `RUNQUOTA_SOCKET` of the gosti process when set, else
 `/run/runquota/runquotad.sock`. A proxy device rather than a bind mount,
@@ -194,9 +203,83 @@ first start, so it reaches the guest's init and every `incus exec`, but not a
 systemd service in the guest, which must set it itself. The group is only
 ranked within its owner's share, so naming one grants nothing.
 
+`--incus-runquota-host-socket <path>` (`runquotaHostSocket`) names the host
+socket the device connects to instead of the endpoint: the endpoint itself or
+a class socket beside it (`class-<class>.sock` in the endpoint's directory,
+such as `/run/runquota/class-ci.sock`), checked verbatim. On a class socket
+RunQuota puts every session in that class, so a container's builds run in
+the host's reservation for it with no configuration in the guest, whose
+socket stays `/run/runquota/runquotad.sock`. The forwarder holds one gid,
+the rendezvous directory's group, so the class socket must admit gosti's uid
+with that gid: owned by gosti's user, or in the rendezvous group with mode
+`0660`, or `0666`. A class socket whose group is another group refuses the
+forwarder even when gosti's user is a member of that group.
+
+The create refuses the host socket, whether named with this option or the
+endpoint by default, when its directory could hold an entry somebody else put
+there: a directory that is a
+symlink, is not owned by root, the RunQuota daemon's account or gosti's
+user, or is group- or world-writable; and a symlink or any non-socket at
+the socket's path (RunQuota's own rendezvous trust rule). A socket that does
+not exist yet is accepted, since its daemon may start later, but the create
+prints a warning naming it: until then builds in the container run unleased.
+Required settings, the session group among them, reach incus as
+`incus config set -- <name> <key>=<value>`, so a value that starts with `-`
+or contains `=` is still read as the value.
+
+Who may connect inside the guest follows the rule a RunQuota client applies
+to the rendezvous before it connects, which depends on the guest's accounts:
+
+- **Neither a `runquota` group nor a `runquota` account** (the default for a
+  stock image): the client expects an owner-only rendezvous, so the
+  directory is root's `0700` and the socket root's `0600`. Only guest root
+  can lease.
+- **Both**: the client expects the shared rendezvous, a directory of exactly
+  `0750` in group `runquota`, owned by the `runquota` account. gosti creates
+  it so, with the socket `runquota:runquota` `0660`, and every member of the
+  group can lease. This is how a CI image lets its unprivileged job user
+  (`runner`) lease: it carries a `runquota` system group with that user in
+  it and a `runquota` system account (no home, no login shell), as the
+  `linux-x64-runner` and `linux-nixos-runner` recipes in `guest-recipes/`
+  do. The ids are looked up in each guest, so the image and the host need
+  not agree on them.
+- **Only one of the two**: the create fails. With the group but no account,
+  each client expects the directory to be owned by itself, so root and
+  `runner` would each refuse what the other accepts; with the account but no
+  group, every client expects an owner-only directory that only the account
+  could enter.
+
+A lookup whose answer cannot be read (`getent` failing other than with "no
+such entry", an account file that cannot be read, a malformed or duplicated
+entry, an id that is not a plain decimal) also fails the create, rather than
+being taken for "absent". A guest with no `getent` at all is not such a
+case: its account files are read instead, so a minimal image keeps working.
+Either way the host side is the same: every connection, whoever made it in
+the guest, reaches the host daemon as the forwarder, the container's owner.
+
+After the device is added, gosti reads the directory's and the socket's
+owner, group and mode back from the guest (`stat`) and fails the create,
+naming the expected and the actual values, if either differs from the
+layout it created.
+
+Two limits of the lookup:
+
+- glibc's `getent` also exits 2 ("no such entry") when a directory service
+  backend such as LDAP or sssd cannot be reached. A guest whose `runquota`
+  group and account exist only in a directory service can therefore be
+  read as having neither and get the root-only layout, which its clients
+  refuse once the service answers. Keep both in the image's local files, as
+  the runner recipes do.
+- A guest's `RUNQUOTA_ENDPOINT_GROUP` and `RUNQUOTA_ENDPOINT_OWNER_UID`,
+  which change the group and owner its clients expect, are not consulted:
+  gosti always lays out the default `runquota` group and account.
+
 A guest that already serves `/run/runquota/runquotad.sock` fails the create,
-and any failed step force-deletes the container. The flags are not on the
-`gosti serve` exec policy.
+and any failed step force-deletes the container. `gosti serve` admits
+`--incus-share-host-runquota`, `--incus-runquota-session` and
+`--incus-runquota-host-socket` (see the serve notes for the rules it
+applies, including the `--allow-runquota-class` list a class socket must be
+on), but not the VM flags below.
 
 ### A VM registered with the host RunQuota daemon
 

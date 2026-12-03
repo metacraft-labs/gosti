@@ -47,7 +47,7 @@ just build         # static build into ./public/ (what the Pages workflow deploy
 just dev-docs      # http://127.0.0.1:8000 live-reload preview
 just open-docs     # open the running server in a browser
 just serve-docs    # one-shot SSR preview
-just test          # SSG smoke + basePath test
+just test          # retired-async-API grep gate, then the SSG smoke + basePath test
 ```
 
 ## Where things live

@@ -133,6 +133,43 @@ suite "CLI Incus lifecycle":
     ])
     check incusEphemeralLimits(bare.cpus, bare.memoryMB).len == 0
 
+  test "--incus-cpu-idle/--incus-memory-low-mb map to cgroup2 raw.lxc lines":
+    let opts = parseCliOpts(@[
+      "run", "--ephemeral", "--backend", "incus",
+      "--cpus", "6", "--memory-mb", "24576",
+      "--incus-cpu-idle", "--incus-memory-low-mb", "12288",
+      "--baseline", "runner-prio", "--", "true",
+    ])
+    check opts.incusCpuIdle
+    check opts.incusMemoryLowMB == 12288
+    let limits = incusEphemeralLimits(opts.cpus, opts.memoryMB,
+                                      opts.incusCpuIdle, opts.incusMemoryLowMB)
+    check limits.len == 3
+    check limits["raw.lxc"] ==
+      "lxc.cgroup2.cpu.idle = 1\nlxc.cgroup2.memory.low = 12884901888"
+    # Each alone renders only its own line; neither ⇒ no raw.lxc key at all.
+    check incusEphemeralLimits(0, 0, true, 0)["raw.lxc"] ==
+      "lxc.cgroup2.cpu.idle = 1"
+    check incusEphemeralLimits(0, 0, false, 64)["raw.lxc"] ==
+      "lxc.cgroup2.memory.low = 67108864"
+    check not incusEphemeralLimits(6, 24576).hasKey("raw.lxc")
+
+  test "--incus-cpu-idle/--incus-memory-low-mb are refused where they cannot apply":
+    for invalid in [
+      @["provision", "--backend", "incus", "--incus-cpu-idle",
+        "--baseline", "b"],
+      @["run", "--ephemeral", "--backend", "libvirt", "--incus-cpu-idle",
+        "--baseline", "b", "--", "true"],
+      @["run", "--ephemeral", "--backend", "incus", "--incus-vm",
+        "--incus-memory-low-mb", "1024", "--baseline", "b", "--", "true"],
+      @["run", "--ephemeral", "--backend", "incus", "--memory-mb", "1024",
+        "--incus-memory-low-mb", "2048", "--baseline", "b", "--", "true"],
+      @["run", "--ephemeral", "--backend", "incus",
+        "--incus-memory-low-mb", "-1", "--baseline", "b", "--", "true"],
+    ]:
+      expect ValueError:
+        discard parseCliOpts(invalid)
+
   test "CLI applies --cpus/--memory-mb as limits before the container starts":
     when defined(linux):
       let work = createTempDir("gosti-cli-incus-limits", "")

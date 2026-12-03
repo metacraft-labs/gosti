@@ -24,7 +24,10 @@
 ## backend's format, resolved through every symlink, under
 ## ``ExecPolicyConfig.imageRoots`` when the operator set any; Incus image
 ## names may not be paths or options; ``--incus-profile`` must be on the
-## profile allowlist (``default`` unless configured). Also the ``gosti serve
+## profile allowlist (``default`` unless configured). The host-RunQuota
+## options of a CI container take only a RunQuota session group name that is
+## not an option, and the daemon's own endpoint or a class socket beside it,
+## verbatim. Also the ``gosti serve
 ## --allow-image-root`` / ``--allow-incus-profile`` parsing and their
 ## environment fallbacks.
 ##
@@ -114,9 +117,31 @@ doAssert mkfifo(fifo.cstring, 0o600) == 0
 let rootLink = fixtures / "root-link"         # a root that is a symlink
 createSymlink(imgRoot, rootLink)
 
+# The host RunQuota rendezvous the policy judges host sockets against. The
+# serve daemon's workers inherit its ``RUNQUOTA_SOCKET``, so the policy reads
+# the same variable; this test points it at a private directory it owns
+# (``0700``, as RunQuota's private scope makes it), short enough under
+# ``/tmp`` that a 64-byte class socket still fits a Unix socket path.
+let rqDir = createTempDir("gprq-", "", "/tmp")
+doAssert chmod(rqDir.cstring, Mode(0o700)) == 0
+let rqEndpoint = rqDir / "runquotad.sock"
+putEnv("RUNQUOTA_SOCKET", rqEndpoint)
+let rqClassCi = runquotaClassSocket(rqEndpoint, "ci")
+let rqLink = runquotaClassSocket(rqEndpoint, "link")
+createSymlink("/var/run/docker.sock", rqLink)   # planted: must be refused
+let rqNotSocket = runquotaClassSocket(rqEndpoint, "file")
+writeFile(rqNotSocket, "")
+# A rendezvous directory any user may write in: a class socket there could
+# be anything anyone put there.
+let rqOpenDir = createTempDir("gprqo-", "", "/tmp")
+doAssert chmod(rqOpenDir.cstring, Mode(0o777)) == 0
+
 let hostPolicy = ExecPolicyConfig(imageRoots: @[imgRoot],
-                                  incusProfiles: @["default", "ci-store"])
-  ## A configured serve host: one image root, two profiles.
+                                  incusProfiles: @["default", "ci-store"],
+                                  runquotaClasses: @["ci", "link", "file"])
+  ## A configured serve host: one image root, two profiles, and the classes
+  ## whose sockets a CI container may reach (``link`` and ``file`` name the
+  ## planted entries above, so only the trust check can refuse them).
 
 # The exact argv shapes ``garm-provider-gosti`` builds (nixos-modules
 # packages/garm-provider-gosti/src/internal/backend/remote.go:
@@ -135,6 +160,23 @@ let providerArgvs = @[
     "--incus-profile", "default",
     "--incus-security-nesting", "--incus-nested-kvm",
     "--cpus", "4", "--memory-mb", "8192", "--keep", "--log-format", "json"],
+  # A CI container that leases from the host RunQuota daemon, in the job's
+  # session group, through the daemon's shared endpoint: the one host socket
+  # a default serve admits (a class socket needs --allow-runquota-class; see
+  # the "Incus host RunQuota" suite).
+  @["run", "--ephemeral", "--backend", "incus", "--baseline", "garm-a1",
+    "--base-image", "runner-base", "--source-image", "runner-base",
+    "--incus-share-host-runquota", "--incus-runquota-session",
+    "ci/metacraft-labs/gosti/12345.1/build", "--incus-runquota-host-socket",
+    rqEndpoint,
+    "--cpus", "4", "--memory-mb", "8192", "--keep", "--log-format", "json"],
+  # A low-priority incus pool (infra docs/CI-Runner-Priority.md): the
+  # container runs cgroup cpu.idle with part of its memory protected.
+  @["run", "--ephemeral", "--backend", "incus", "--baseline", "garm-a1",
+    "--base-image", "runner-base", "--source-image", "runner-base",
+    "--incus-profile", "default", "--cpus", "4", "--memory-mb", "8192",
+    "--incus-cpu-idle", "--incus-memory-low-mb", "2048",
+    "--keep", "--log-format", "json"],
   @["run", "--ephemeral", "--backend", "tart-linux-arm", "--baseline",
     "garm-a1", "--base-image", "ghcr.io/x/y:1", "--source-image",
     "ghcr.io/x/y:1", "--keep", "--log-format", "json"],
@@ -951,6 +993,218 @@ suite "t_serve_exec_policy: Incus shared build stores":
     serveAllowlistsFromEnv(flagged)
     check flagged.allowIncusReprobuildStores == @["/srv/c"]
 
+suite "t_serve_exec_policy: Incus host RunQuota":
+  # A CI container whose builds lease from the host's RunQuota daemon: the
+  # provider passes the capability switch, the job's session group and, on a
+  # host whose operator allows its CI class, that class's socket. The
+  # endpoint the policy checks against is the daemon's own RUNQUOTA_SOCKET
+  # (``rqEndpoint`` here), which its workers inherit.
+  template withRunQuotaSocket(value: string; body: untyped) =
+    let previous = getEnv("RUNQUOTA_SOCKET")
+    if value.len > 0: putEnv("RUNQUOTA_SOCKET", value)
+    else: delEnv("RUNQUOTA_SOCKET")
+    try:
+      body
+    finally:
+      putEnv("RUNQUOTA_SOCKET", previous)
+
+  proc withRunQuota(extra: varargs[string]): seq[string] =
+    result = @["run", "--ephemeral", "--backend", "incus", "--baseline",
+               "garm-a1", "--base-image", "runner-base",
+               "--incus-share-host-runquota"]
+    for e in extra: result.add(e)
+    result.add(@["--keep", "--log-format", "json"])
+
+  let ciOnly = ExecPolicyConfig(runquotaClasses: @["ci"])
+  let classPolicy = ExecPolicyConfig(runquotaClasses: @["ci", "ci_2-x",
+                                                        'c'.repeat(64)])
+
+  test "the capability switch, a session and the endpoint are admitted by default":
+    check allowed(withRunQuota())
+    check allowed(withRunQuota("--incus-runquota-session",
+      "ci/metacraft-labs/gosti/12345.1/build"))
+    check allowed(withRunQuota("--incus-runquota-session", 'a'.repeat(128)))
+    check allowed(withRunQuota("--incus-runquota-host-socket", rqEndpoint))
+    # The socket need not exist yet: the forwarder connects when a build
+    # in the guest does, as any RunQuota client would.
+    check not fileExists(rqEndpoint)
+
+  test "a class socket needs the operator's --allow-runquota-class":
+    let ciArgv = withRunQuota("--incus-runquota-session", "ci/o/r/1.1/j",
+      "--incus-runquota-host-socket", rqClassCi)
+    check refusedWith(ciArgv, "class 'ci' is not allowed")
+    check refusedWith(ciArgv, "--allow-runquota-class")
+    check allowed(ciArgv, ciOnly)
+    check allowed(ciArgv, hostPolicy)
+    check refusedWith(withRunQuota("--incus-runquota-host-socket",
+      runquotaClassSocket(rqEndpoint, "interactive")),
+      "class 'interactive' is not allowed", ciOnly)
+    # Exact names: no case folding, no prefix match.
+    check refusedWith(withRunQuota("--incus-runquota-host-socket",
+      runquotaClassSocket(rqEndpoint, "CI")), "is not allowed", ciOnly)
+    check refusedWith(withRunQuota("--incus-runquota-host-socket",
+      runquotaClassSocket(rqEndpoint, "ci2")), "is not allowed", ciOnly)
+    check allowed(withRunQuota("--incus-runquota-host-socket",
+      runquotaClassSocket(rqEndpoint, "ci_2-x")), classPolicy)
+    check allowed(withRunQuota("--incus-runquota-host-socket",
+      runquotaClassSocket(rqEndpoint, 'c'.repeat(64))), classPolicy)
+    check DefaultRunQuotaClasses.len == 0
+
+  test "a session group outside RunQuota's rule is refused":
+    check refusedWith(withRunQuota("--incus-runquota-session",
+      'a'.repeat(129)), "at most 128 bytes")
+    for bad in ["bad\nname", "bad\x01", "tab\there", "del\x7f"]:
+      check refusedWith(withRunQuota("--incus-runquota-session", bad),
+                        "control characters")
+    check refusedWith(withRunQuota("--incus-runquota-session", ""),
+                      "is empty")
+    # The worker hands the name to `incus config set` as its own argument.
+    # It passes `--` first now, but the policy keeps refusing the spelling.
+    for bad in ["-", "--project=other", "-pprivileged"]:
+      check refusedWith(withRunQuota("--incus-runquota-session", bad),
+                        "may not start with '-'")
+
+  test "the host socket must be the daemon's endpoint or a class socket":
+    for bad in [
+        "/var/run/docker.sock",            # another daemon's socket
+        "/var/lib/incus/unix.socket",      # incus itself
+        rqDir & "/../" & rqDir.extractFilename & "/class-ci.sock",
+        rqDir & "/class-../x.sock",        # '..' as a class name
+        rqDir & "/class-a/b.sock",         # a subdirectory
+        rqDir & "/sub/class-ci.sock",
+        rqDir & "//class-ci.sock",         # not verbatim
+        rqDir & "/./class-ci.sock",
+        rqDir & "/class-ci.sock/",
+        rqDir & "/class-.sock",            # empty class
+        rqDir & "/class-c i.sock",
+        rqDir & "/class-ci.sock.sock",
+        rqDir & "/class-ci",
+        rqEndpoint & "2",
+        rqDir & "/other.sock",
+        rqDir & "/class-" & 'c'.repeat(65) & ".sock",
+        rqDir & "X/class-ci.sock",
+        rqDir]:
+      check refusedWith(withRunQuota("--incus-runquota-host-socket", bad),
+                        "host RunQuota socket", classPolicy)
+    check refusedWith(withRunQuota("--incus-runquota-host-socket",
+      "run/runquota/class-ci.sock"), "not an absolute path", classPolicy)
+    check refusedWith(withRunQuota("--incus-runquota-host-socket", ""),
+                      "is empty", classPolicy)
+    check refusedWith(withRunQuota("--incus-runquota-host-socket",
+      rqClassCi & "\0/x"), "NUL", classPolicy)
+
+  test "the rendezvous directory must be one no other user can write":
+    # A symlink planted at a class socket's path would let the forwarder
+    # connect to whatever it points at; so would any entry in a directory
+    # another user may write in.
+    check refusedWith(withRunQuota("--incus-runquota-host-socket", rqLink),
+                      "is a symlink", hostPolicy)
+    check refusedWith(withRunQuota("--incus-runquota-host-socket",
+      rqNotSocket), "is not a socket", hostPolicy)
+    withRunQuotaSocket(rqOpenDir / "runquotad.sock"):
+      for path in [rqOpenDir / "runquotad.sock",
+                   runquotaClassSocket(rqOpenDir / "runquotad.sock", "ci")]:
+        check refusedWith(withRunQuota("--incus-runquota-host-socket", path),
+                          "group- or world-writable", hostPolicy)
+      # Group-writable is as bad as world-writable.
+      doAssert chmod(rqOpenDir.cstring, Mode(0o770)) == 0
+      check refusedWith(withRunQuota("--incus-runquota-host-socket",
+        rqOpenDir / "runquotad.sock"), "group- or world-writable", hostPolicy)
+      doAssert chmod(rqOpenDir.cstring, Mode(0o777)) == 0
+    # The private-scope shape: owned by this user, 0755 or 0700, accepted.
+    doAssert chmod(rqDir.cstring, Mode(0o755)) == 0
+    check allowed(withRunQuota("--incus-runquota-host-socket", rqClassCi),
+                  hostPolicy)
+    doAssert chmod(rqDir.cstring, Mode(0o700)) == 0
+    check allowed(withRunQuota("--incus-runquota-host-socket", rqClassCi),
+                  hostPolicy)
+    # A rendezvous directory that does not exist cannot be judged.
+    withRunQuotaSocket(rqDir / "missing" / "runquotad.sock"):
+      check refusedWith(withRunQuota("--incus-runquota-host-socket",
+        rqDir / "missing" / "runquotad.sock"), "cannot be inspected",
+        hostPolicy)
+    # A directory that is itself a symlink is not followed.
+    let dirLink = rqDir & "-link"
+    createSymlink(rqDir, dirLink)
+    defer: removeFile(dirLink)
+    withRunQuotaSocket(dirLink / "runquotad.sock"):
+      check refusedWith(withRunQuota("--incus-runquota-host-socket",
+        dirLink / "runquotad.sock"), "is a symlink", hostPolicy)
+
+  test "the endpoint is the daemon's own RUNQUOTA_SOCKET":
+    withRunQuotaSocket(rqDir / "d.sock"):
+      check allowed(withRunQuota("--incus-runquota-host-socket",
+        rqDir / "class-ci.sock"), ciOnly)
+      check allowed(withRunQuota("--incus-runquota-host-socket",
+        rqDir / "d.sock"))
+      check refusedWith(withRunQuota("--incus-runquota-host-socket",
+        rqEndpoint), "host RunQuota socket")
+      check refusedWith(withRunQuota("--incus-runquota-host-socket",
+        "/run/runquota/class-ci.sock"), "host RunQuota socket", ciOnly)
+    # A long endpoint directory cannot yield a path no socket can have.
+    withRunQuotaSocket("/srv/" & 'd'.repeat(90) & "/d.sock"):
+      check refusedWith(withRunQuota("--incus-runquota-host-socket",
+        "/srv/" & 'd'.repeat(90) & "/class-" & 'c'.repeat(20) & ".sock"),
+        "longer than a Unix socket path", classPolicy)
+
+  test "each occurrence is checked, not only the one the worker keeps":
+    check refusedWith(withRunQuota(
+      "--incus-runquota-host-socket", "/var/run/docker.sock",
+      "--incus-runquota-host-socket", rqClassCi),
+      "host RunQuota socket", ciOnly)
+    check refusedWith(withRunQuota(
+      "--incus-runquota-host-socket", runquotaClassSocket(rqEndpoint, "x"),
+      "--incus-runquota-host-socket", rqClassCi), "is not allowed", ciOnly)
+    check refusedWith(withRunQuota(
+      "--incus-runquota-session", "-x",
+      "--incus-runquota-session", "ok"), "may not start with '-'")
+
+  test "the VM registration flags stay off the policy":
+    # Out of scope for CI containers: a VM's shape is held on the host daemon
+    # by a holder process the worker starts.
+    check refusedWith(withRunQuota("--incus-vm"),
+                      "'--incus-vm' is not allowed")
+    check refusedWith(withRunQuota("--incus-register-host-runquota"),
+                      "'--incus-register-host-runquota' is not allowed")
+
+  test "the worker reads exactly what the policy admitted":
+    let argv = withRunQuota("--incus-runquota-session", "ci/o/r/1.1/j",
+      "--incus-runquota-host-socket", rqClassCi)
+    check allowed(argv, ciOnly)
+    let o = parseCliOpts(argv)
+    check o.incusShareHostRunQuota
+    check o.incusRunQuotaSession == "ci/o/r/1.1/j"
+    check o.incusRunQuotaHostSocket == rqClassCi
+
+  test "--allow-runquota-class parses, repeats and falls back to env":
+    let o = parseCliOpts(@["serve", "--allow-runquota-class", "ci",
+                           "--allow-runquota-class", "build_2"])
+    check o.allowRunquotaClasses == @["ci", "build_2"]
+    for bad in ["", "c i", "../x", "a.b", 'c'.repeat(65), "x/y"]:
+      expect ValueError:
+        discard parseCliOpts(@["serve", "--allow-runquota-class", bad])
+    expect ValueError:
+      discard parseCliOpts(@["serve", "--allow-runquota-class"])
+    putEnv("GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES", "ci, build")
+    defer: delEnv("GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES")
+    var fromEnv = parseCliOpts(@["serve"])
+    serveAllowlistsFromEnv(fromEnv)
+    check fromEnv.allowRunquotaClasses == @["ci", "build"]
+    var flagWins = parseCliOpts(@["serve", "--allow-runquota-class", "x"])
+    serveAllowlistsFromEnv(flagWins)
+    check flagWins.allowRunquotaClasses == @["x"]
+    putEnv("GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES", "ci,a b")
+    var bad = parseCliOpts(@["serve"])
+    expect ValueError:
+      serveAllowlistsFromEnv(bad)
+    delEnv("GOSTI_SERVE_ALLOW_RUNQUOTA_CLASSES")
+    # And it reaches the daemon's config, then the policy.
+    let cfg = serveConfigFor(parseCliOpts(@["serve", "--allow-runquota-class",
+                                            "ci"]), "tok", "127.0.0.1", 0)
+    check cfg.allowRunquotaClasses == @["ci"]
+    check refusedWith(withRunQuota("--allow-runquota-class", "ci"),
+                      "'--allow-runquota-class' is not allowed")
+
 suite "t_serve_exec_policy: serve allowlist configuration":
   test "--allow-image-root / --allow-incus-profile parse and repeat":
     let o = parseCliOpts(@["serve", "--listen", "127.0.0.1:0",
@@ -1058,6 +1312,7 @@ suite "t_serve_exec_policy: the policy agrees with the worker's parser":
     if o.listen.len > 0: result.add("listen")
     if o.allowImageRoots.len > 0: result.add("allowImageRoots")
     if o.allowIncusProfiles.len > 0: result.add("allowIncusProfiles")
+    if o.allowRunquotaClasses.len > 0: result.add("allowRunquotaClasses")
 
   # The images a generated argv can reach that ARE legitimate goldens, as
   # real paths: under the root, and anywhere on the host.
@@ -1089,6 +1344,30 @@ suite "t_serve_exec_policy: the policy agrees with the worker's parser":
       let legit = if pc.imageRoots.len > 0: inRootImages
                   else: anywhereImages
       if real notin legit: return "image '" & v & "' -> '" & real & "'"
+    # The host socket the rendezvous forwards to, judged without the
+    # policy's helpers: the daemon's endpoint (the RUNQUOTA_SOCKET the
+    # worker inherits), or class-<name>.sock directly beside it for a class
+    # the operator allowed; not a symlink or other non-socket entry; in a
+    # real directory nobody but its owner can write.
+    let hs = o.incusRunQuotaHostSocket
+    if hs.len > 0:
+      let endpoint = getEnv("RUNQUOTA_SOCKET")
+      let dir = endpoint[0 ..< endpoint.rfind('/')]
+      var ok = hs == endpoint
+      if not ok and hs.startsWith(dir & "/class-") and hs.endsWith(".sock"):
+        let cls = hs[(dir & "/class-").len ..< hs.len - ".sock".len]
+        ok = cls.len in 1 .. 64 and
+          cls.allCharsInSet(Letters + Digits + {'_', '-'}) and
+          cls in pc.runquotaClasses
+      if not ok: return "host socket '" & hs & "'"
+      var st: Stat
+      if lstat(hs.cstring, st) == 0 and not S_ISSOCK(st.st_mode):
+        return "host socket entry '" & hs & "'"
+      if lstat(dir.cstring, st) != 0 or not S_ISDIR(st.st_mode) or
+          (int(st.st_mode) and 0o022) != 0:
+        return "rendezvous directory '" & dir & "'"
+    if o.incusRunQuotaSession.startsWith("-"):
+      return "session '" & o.incusRunQuotaSession & "'"
     ""
 
   let seedDir = createTempDir("gosti-policy-seed-", "")
@@ -1189,7 +1468,16 @@ suite "t_serve_exec_policy: the policy agrees with the worker's parser":
       notAnImage, fifo, imgRoot, "/dev/null", "/etc/passwd",
       imgRoot / "missing.qcow2", "golden.qcow2", "runner-base",
       "-pprivileged", "images:debian/12", "default", "ci-store",
-      "privileged", "Default"]
+      "privileged", "Default",
+      # The host-RunQuota options and values aimed at other host sockets.
+      "--incus-share-host-runquota", "--incus-runquota-session",
+      "--incus-runquota-host-socket", "--incus-runquota-host-socket",
+      runquotaClassSocket(hostRunQuotaEndpoint(), "ci"),
+      hostRunQuotaEndpoint(), "/var/run/docker.sock",
+      "/var/lib/incus/unix.socket",
+      hostRunQuotaEndpoint().parentDir & "/../incus/class-x.sock",
+      hostRunQuotaEndpoint().parentDir & "/class-../x.sock",
+      "ci/o/r/1.1/j", "-pprivileged"]
     var rng = initRand(0x613)
     var admitted = [0, 0]           # [default config, configured host]
     var imageAdmitted = [0, 0]      # of those, carrying an image or profile
@@ -1225,6 +1513,109 @@ suite "t_serve_exec_policy: the policy agrees with the worker's parser":
     echo "  admitted ", admitted, " of 40000 generated argvs (default, host)",
       "; with an image/profile: ", imageAdmitted
 
+  test "seeded host-RunQuota values: nothing admitted reaches another socket":
+    # The 40,000 argvs above rarely carry a host-RunQuota VALUE as a real
+    # option. This generator starts from the provider's container shape and
+    # substitutes the session and host-socket values from a pool of edge
+    # cases, so the policy's rules for them are what is exercised.
+    #
+    # What this property can and cannot see. It checks only argvs the policy
+    # ADMITS, so a policy that wrongly refuses (the switch dropped from the
+    # allowlist, say) passes it; the explicit cases of the "Incus host
+    # RunQuota" suite are what catch that. And an argv the worker's own
+    # parser refuses is harmless to admit in general, but not here: every
+    # seed is a valid shape, so an admitted argv whose values the worker then
+    # refuses means the policy's rule went weaker than the worker's, and is
+    # counted as a disagreement.
+    #
+    # Two of the policy's checks cannot be told apart here by construction:
+    # removing the class-NAME check changes nothing the policy admits,
+    # because the class must also be on the allowlist, whose entries are
+    # validated class names; and removing the symlink-at-path check changes
+    # nothing either, because a symlink is also refused as not a socket.
+    # The explicit cases and the Incus unit test pin those.
+    let sessionPool = @["ci/o/r/1.1/j", "ok", 'a'.repeat(128),
+      'a'.repeat(129), "-x", "--project=other", "a=b", "", "bad\nname",
+      "-", "x\0y"]
+    let socketPool = @[rqEndpoint, rqClassCi,
+      runquotaClassSocket(rqEndpoint, "other"),       # not allowed
+      runquotaClassSocket(rqEndpoint, "CI"),
+      rqLink, rqNotSocket,                            # planted entries
+      rqDir & "/class-../x.sock", rqDir & "/../" & rqDir.extractFilename &
+        "/class-ci.sock", rqDir & "//class-ci.sock", rqClassCi & "/",
+      rqClassCi & ".sock", rqDir & "/class-ci", rqClassCi & "\0",
+      rqDir & "/class-" & 'c'.repeat(65) & ".sock",
+      runquotaClassSocket(rqEndpoint, 'c'.repeat(64)), "-x", "a=b",
+      "/var/run/docker.sock", rqOpenDir / "runquotad.sock",
+      runquotaClassSocket(rqOpenDir / "runquotad.sock", "ci"),
+      "relative/class-ci.sock", rqEndpoint & "2", ""]
+    let configs = [ExecPolicyConfig(),
+                   ExecPolicyConfig(runquotaClasses: @["ci", 'c'.repeat(64)]),
+                   hostPolicy]
+    # Half the argvs are judged with the daemon's endpoint in a directory
+    # any user may write (``rqOpenDir``), where every socket value is
+    # well-formed text and only the trust check can refuse it.
+    let openEndpoint = rqOpenDir / "runquotad.sock"
+    let openPool = @[openEndpoint, runquotaClassSocket(openEndpoint, "ci"),
+                     runquotaClassSocket(openEndpoint, 'c'.repeat(64))]
+    var rng = initRand(0x7251)
+    var admittedWithSocket = 0     # admitted, carrying a host-socket value
+    var admittedClassSocket = 0    # ...that is a class socket
+    var refusedWithSocket = 0
+    var judgedInOpenDir = 0        # argvs with a socket value under openEndpoint
+    var disagreements = 0
+    for round in 0 ..< 12_000:
+      let inOpenDir = round mod 2 == 1
+      putEnv("RUNQUOTA_SOCKET", if inOpenDir: openEndpoint else: rqEndpoint)
+      let pool = if inOpenDir: socketPool & openPool & openPool
+                 else: socketPool
+      var argv = @["run", "--ephemeral", "--backend", "incus", "--baseline",
+                   "garm-a1", "--base-image", "runner-base",
+                   "--incus-share-host-runquota"]
+      var socketCount = 0
+      for _ in 0 .. rng.rand(2):
+        if rng.rand(1) == 0:
+          argv.add(@["--incus-runquota-session",
+                     sessionPool[rng.rand(sessionPool.high)]])
+        else:
+          argv.add(@["--incus-runquota-host-socket",
+                     pool[rng.rand(pool.high)]])
+          inc socketCount
+      argv.add(@["--keep", "--log-format", "json"])
+      if inOpenDir and socketCount > 0: inc judgedInOpenDir
+      for pc in configs:
+        if allowed(argv, pc):
+          if socketCount > 0:
+            inc admittedWithSocket
+            for i in 0 ..< argv.high:
+              if argv[i] == "--incus-runquota-host-socket" and
+                  argv[i + 1] != rqEndpoint:
+                inc admittedClassSocket
+                break
+          var parsedOk = true
+          try: discard parseCliOpts(argv)
+          except CatchableError: parsedOk = false
+          if not parsedOk:
+            echo "  admitted, but the worker refuses its values: ", argv
+            inc disagreements
+          elif not checkAgreement(argv, pc):
+            inc disagreements
+        elif socketCount > 0:
+          inc refusedWithSocket
+    putEnv("RUNQUOTA_SOCKET", rqEndpoint)
+    check disagreements == 0
+    check judgedInOpenDir > 2000
+    # Coverage of its own, so the property cannot hold vacuously.
+    check admittedWithSocket > 300
+    check admittedClassSocket > 100
+    check refusedWithSocket > 300
+    echo "  host-RunQuota generator: admitted with a socket ",
+      admittedWithSocket, " (class sockets ", admittedClassSocket,
+      "), refused with a socket ", refusedWithSocket,
+      "; judged in a writable rendezvous ", judgedInOpenDir
+
   removeDir(seedDir)
 
 removeDir(fixtures)
+removeDir(rqDir)
+removeDir(rqOpenDir)

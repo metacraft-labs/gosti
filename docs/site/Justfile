@@ -8,8 +8,17 @@
 # direnv, prefix a recipe with this flake -- no sibling checkouts needed:
 #   nix develop ./docs/site -c just --justfile docs/site/Justfile --working-directory docs/site build
 
-test:
+# The site's tests: the retired-async-API gate first (it reads the sources
+# only), then the SSG smoke + basePath test.
+test: test-no-legacy-apis
     nim c -r --hints:off tests/test_site_builds.nim
+
+# Fails when a source or test of the site uses IsoNim's retired resource,
+# suspense or transition API, or product code keeps the hand-written async
+# wiring (generation counters, loading flags, loading phase enums) that IsoNim's
+# async values replace. Needs an IsoNim that ships `isonim/testing/legacy_api_gate`.
+test-no-legacy-apis:
+    nim c -r --hints:off -o:build/test_no_legacy_apis tests/test_no_legacy_apis.nim
 
 # Static build into ./public/ (what the GitHub Pages workflow deploys).
 build:
