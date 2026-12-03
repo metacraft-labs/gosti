@@ -135,6 +135,13 @@ let providerArgvs = @[
     "--incus-profile", "default",
     "--incus-security-nesting", "--incus-nested-kvm",
     "--cpus", "4", "--memory-mb", "8192", "--keep", "--log-format", "json"],
+  # A low-priority incus pool (infra docs/CI-Runner-Priority.md): the
+  # container runs cgroup cpu.idle with part of its memory protected.
+  @["run", "--ephemeral", "--backend", "incus", "--baseline", "garm-a1",
+    "--base-image", "runner-base", "--source-image", "runner-base",
+    "--incus-profile", "default", "--cpus", "4", "--memory-mb", "8192",
+    "--incus-cpu-idle", "--incus-memory-low-mb", "2048",
+    "--keep", "--log-format", "json"],
   @["run", "--ephemeral", "--backend", "tart-linux-arm", "--baseline",
     "garm-a1", "--base-image", "ghcr.io/x/y:1", "--source-image",
     "ghcr.io/x/y:1", "--keep", "--log-format", "json"],
