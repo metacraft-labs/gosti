@@ -476,6 +476,11 @@ proc incusCreateLockDir*(): string =
   if result.len == 0: result = getEnv("RUNTIME_DIRECTORY").strip()
   if result.len == 0: result = getTempDir()
 
+const CreateSlotBusy* = cint(-2)
+  ## `acquireCreateSlot(failOpen = false)`: every slot stayed held for the whole
+  ## wait, so the create must NOT start (a start would add an incusd operation
+  ## that cannot be cancelled once past the image download).
+
 proc createSlotPrefix*(base: string): string =
   ## Lock-file prefix for one base image: per base image is per GARM
   ## provider in practice (each provider maps its own image alias).
@@ -493,11 +498,13 @@ when defined(posix):
   const LockNb = cint(4)
 
   proc acquireCreateSlot*(base: string, slots: int,
-                          waitSec: int): cint =
+                          waitSec: int, failOpen = true): cint =
     ## Take one of ``slots`` host-wide flock slots for creates of ``base``.
     ## Returns the held fd (close it to release), or -1 when ``slots <= 0``
     ## (unlimited) or no slot freed up within ``waitSec`` (the create then
-    ## proceeds unthrottled rather than failing the job).
+    ## proceeds unthrottled rather than failing the job). With
+    ## ``failOpen = false`` a wait that times out returns ``CreateSlotBusy``
+    ## instead, and the caller must refuse the create.
     if slots <= 0: return -1
     let prefix = createSlotPrefix(base)
     let deadline = epochTime() + waitSec.float
@@ -516,7 +523,8 @@ when defined(posix):
         stderr.writeLine("gosti: GOSTI_INCUS_CREATE_CONCURRENCY=" & $slots &
           " ignored: cannot open lock files under " & prefix.parentDir)
         return -1
-      if epochTime() > deadline: return -1
+      if epochTime() > deadline:
+        return (if failOpen: cint(-1) else: CreateSlotBusy)
       sleep(1000)
 
   proc releaseCreateSlot*(fd: cint) =
@@ -546,7 +554,8 @@ static int gosti_try_create_slot(const wchar_t *path, int *contended) {
     {.importc: "gosti_try_create_slot", nodecl.}
   proc closeCreateSlot(fd: cint): cint {.importc: "_close", header: "<io.h>".}
 
-  proc acquireCreateSlot*(base: string, slots: int, waitSec: int): cint =
+  proc acquireCreateSlot*(base: string, slots: int, waitSec: int,
+                          failOpen = true): cint =
     ## A non-inherited CRT descriptor holds a Windows exclusive file share.
     ## A second open conflicts even in the same process; process exit releases
     ## the share automatically. This matches the POSIX flock lifetime.
@@ -565,13 +574,15 @@ static int gosti_try_create_slot(const wchar_t *path, int *contended) {
         stderr.writeLine("gosti: GOSTI_INCUS_CREATE_CONCURRENCY=" & $slots &
           " ignored: cannot open lock files under " & prefix.parentDir)
         return -1
-      if epochTime() > deadline: return -1
+      if epochTime() > deadline:
+        return (if failOpen: cint(-1) else: CreateSlotBusy)
       sleep(1000)
 
   proc releaseCreateSlot*(fd: cint) =
     if fd >= 0: discard closeCreateSlot(fd)
 else:
-  proc acquireCreateSlot*(base: string, slots: int, waitSec: int): cint = -1
+  proc acquireCreateSlot*(base: string, slots: int, waitSec: int,
+                          failOpen = true): cint = -1
   proc releaseCreateSlot*(fd: cint) = discard
 
 proc containerExists*(b: IncusBackend, name: string): bool =
@@ -905,6 +916,56 @@ proc lockedDatasetHolders*(name: string): string =
   except CatchableError:
     result = ""
 
+const CreateOperationBusyNeedle* = "busy running a \"create\" operation"
+  ## incusd's refusal to delete an instance whose create operation is still
+  ## running. MEASURED on a real incus 7.0 daemon (2026-11-06): the operation
+  ## ("Creating instance") reports ``may_cancel: true`` only while the image is
+  ## still downloading; afterwards ``incus init`` answers SIGINT with "This
+  ## operation can't be cancelled" and the operation runs to SUCCESS. So the
+  ## only reliable way to a deletable instance is to wait the operation out.
+
+proc createOperationIds(b: IncusBackend, name: string): seq[string] =
+  ## Ids of the running "Creating instance" operations whose resources name
+  ## ``name``. Empty when there is none, or when incus could not tell us
+  ## (the caller then falls back to the ordinary retry).
+  let l = b.runIncus(@["operation", "list", "--format", "csv"], timeoutSec = 60)
+  if l.exitCode != 0: return @[]
+  for row in l.stdout.splitLines():
+    let cols = row.split(',')
+    # id,class,description,status,may_cancel,created
+    if cols.len < 4 or cols[2] != "Creating instance" or
+       cols[3].toUpperAscii() != "RUNNING":
+      continue
+    let s = b.runIncus(@["operation", "show", cols[0]], timeoutSec = 60)
+    if s.exitCode == 0:
+      # exact entry: `- /1.0/instances/garm-ab` must not match garm-abc
+      for ln in s.stdout.splitLines():
+        let e = ln.strip().strip(chars = {'-', ' '})
+        if e.split('?')[0] == "/1.0/instances/" & name:
+          result.add(cols[0])
+          break
+
+proc waitCreateOperationsSec(b: IncusBackend, name: string,
+                             maxSec: int): bool =
+  ## Block until every running create operation of ``name`` has ended or
+  ## ``maxSec`` has passed. True only when there WAS one and none is left
+  ## running; false when none was found (nothing to wait for: the caller backs
+  ## off as usual instead of retrying hot) or one is still running. The server-side
+  ## ``/wait`` endpoint is used because ``incus operation`` has no ``wait``
+  ## verb; a finished or purged operation answers "not found", which is also
+  ## the success case.
+  let ids = b.createOperationIds(name)
+  if ids.len == 0: return false
+  let t0 = epochTime()
+  for id in ids:
+    # one shared deadline for all ids, not maxSec each
+    let left = maxSec - int(epochTime() - t0)
+    if left < 1: break
+    discard b.runIncus(@["query",
+      "/1.0/operations/" & id & "/wait?timeout=" & $left],
+      timeoutSec = left + 30)
+  b.createOperationIds(name).len == 0
+
 proc destroyContainerVerified*(b: IncusBackend, name: string;
                                budgetSec = DefaultDestroyBudgetSec;
                                sleeper: proc (ms: int) = nil) =
@@ -1017,6 +1078,15 @@ proc destroyContainerVerified*(b: IncusBackend, name: string;
       (if transient: "transient" else: "unexpected") & "): " & lastOutput)
     if spentSec() + (delayMs.float / 1000.0) > budgetSec.float:
       break
+    # The delete was refused because the instance's CREATE is still running
+    # (GARM gave up on it at its deadline). Backing off cannot help: wait the
+    # operation out, bounded by what is left of the budget, then retry at once.
+    if CreateOperationBusyNeedle in lastOutput:
+      let left = max(1, int(budgetSec.float - spentSec()))
+      if b.waitCreateOperationsSec(name, left):
+        continue
+      if spentSec() > budgetSec.float:
+        break
     doSleep(delayMs)
     sleptMs += delayMs
     delayMs = min(delayMs * 2, 30_000)
@@ -2172,9 +2242,17 @@ proc provisionEphemeralClone*(b: IncusBackend,
     launchArgs.add(p)
   # Throttle concurrent creates of this base image host-wide (opt-in), so a
   # burst of retries cannot multiply incusd operations. The wait is bounded by
-  # the init timeout; past it the create proceeds rather than failing.
+  # the init timeout; past it the create is REFUSED (GARM retries it later).
+  # It used to proceed unthrottled, which on a loaded host stacked up
+  # incusd create operations that cannot be cancelled (F14.2, TF2b).
   let createSlot = acquireCreateSlot(base, incusCreateConcurrency(),
-                                     incusInitTimeoutSec())
+                                     incusInitTimeoutSec(), failOpen = false)
+  if createSlot == CreateSlotBusy:
+    raise newGostiError($b.id, lpProvisioning,
+      "create queue full: " & $incusCreateConcurrency() &
+      " create(s) of " & base & " already in flight after waiting " &
+      $incusInitTimeoutSec() & "s; not starting " & spec.name &
+      " (retry later)")
   defer: releaseCreateSlot(createSlot)
   var holder: RunQuotaVmHolder
   var holding = false

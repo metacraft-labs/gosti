@@ -306,6 +306,7 @@ proc isTransientIncusDeleteError*(output: string): bool =
   let o = output.toLowerAscii()
   for needle in ["dataset is busy", "device or resource busy",
                  "resource busy", "timed out", "operation already in progress",
-                 "is currently being", "try again"]:
+                 "is currently being", "try again",
+                 "busy running a \"create\" operation"]:
     if needle in o: return true
   false
