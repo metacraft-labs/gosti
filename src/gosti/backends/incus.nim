@@ -937,8 +937,13 @@ proc createOperationIds(b: IncusBackend, name: string): seq[string] =
        cols[3].toUpperAscii() != "RUNNING":
       continue
     let s = b.runIncus(@["operation", "show", cols[0]], timeoutSec = 60)
-    if s.exitCode == 0 and ("/instances/" & name) in s.stdout:
-      result.add(cols[0])
+    if s.exitCode == 0:
+      # exact entry: `- /1.0/instances/garm-ab` must not match garm-abc
+      for ln in s.stdout.splitLines():
+        let e = ln.strip().strip(chars = {'-', ' '})
+        if e.split('?')[0] == "/1.0/instances/" & name:
+          result.add(cols[0])
+          break
 
 proc waitCreateOperationsSec(b: IncusBackend, name: string,
                              maxSec: int): bool =
@@ -951,10 +956,14 @@ proc waitCreateOperationsSec(b: IncusBackend, name: string,
   ## the success case.
   let ids = b.createOperationIds(name)
   if ids.len == 0: return false
+  let t0 = epochTime()
   for id in ids:
+    # one shared deadline for all ids, not maxSec each
+    let left = maxSec - int(epochTime() - t0)
+    if left < 1: break
     discard b.runIncus(@["query",
-      "/1.0/operations/" & id & "/wait?timeout=" & $max(1, maxSec)],
-      timeoutSec = max(1, maxSec) + 30)
+      "/1.0/operations/" & id & "/wait?timeout=" & $left],
+      timeoutSec = left + 30)
   b.createOperationIds(name).len == 0
 
 proc destroyContainerVerified*(b: IncusBackend, name: string;
@@ -1076,6 +1085,8 @@ proc destroyContainerVerified*(b: IncusBackend, name: string;
       let left = max(1, int(budgetSec.float - spentSec()))
       if b.waitCreateOperationsSec(name, left):
         continue
+      if spentSec() > budgetSec.float:
+        break
     doSleep(delayMs)
     sleptMs += delayMs
     delayMs = min(delayMs * 2, 30_000)

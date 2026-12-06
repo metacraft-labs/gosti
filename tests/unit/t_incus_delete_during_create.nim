@@ -83,7 +83,7 @@ proc fakeIncus(work: string; createOpEndsAfterWaits = 0): string =
     "    rm -f \"$W/op\"; echo 'Error: not found' >&2; exit 1 ;;\n" &
     "  delete)\n" &
     "    t=$2; [ \"$t\" = '--force' ] && t=$3\n" &
-    "    if [ -e \"$W/op\" ]; then\n" &
+    "    if [ -e \"$W/op\" ] || [ \"$(cat \"$W/refuse\" 2>/dev/null)\" = \"$t\" ]; then\n" &
     "      echo 'Error: Failed deleting instance \"'$t'\" in project \"default\": " &
     "Failed to create instance delete operation: Instance is busy running a " &
     "\"create\" operation' >&2\n" &
@@ -123,3 +123,15 @@ suite "incus teardown while the create operation is still running (TF1)":
       sleeper = proc (ms: int) = discard)
     check readFile(work / "containers") == ""
     check "operation" notin readFile(work / "log")
+
+  test "another instance's create operation (name prefix) is not waited on":
+    let work = createTempDir("vmh-delete-during-create-prefix", "")
+    defer: removeDir(work)
+    writeFile(work / "containers", "garm-ab,RUNNING\ngarm-abc,RUNNING\n")
+    writeFile(work / "op", "garm-abc")      # the running create is garm-abc's
+    writeFile(work / "refuse", "garm-ab")   # garm-ab is refused as busy
+    let ib = IncusBackend(newIncusBackend(@[fakeIncus(work)]))
+    expect CatchableError:
+      ib.destroyContainerVerified("garm-ab", budgetSec = 5,
+        sleeper = proc (ms: int) = discard)
+    check "query" notin readFile(work / "log")
