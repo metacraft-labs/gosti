@@ -2349,6 +2349,10 @@ method probeAvailability*(b: IncusBackend): bool =
   ## ``incus info`` succeeds ⇒ the daemon is reachable through our command
   ## vector. Never raises (the auto-selector treats a raise as "no").
   when defined(linux):
+    # A client that is not installed is unavailable without a launch. serve
+    # probes every backend on each /v1/info and /v1/manifest request.
+    if b.incusClientMissing():
+      return false
     try:
       let r = b.runIncus(@["info"], timeoutSec = 30)
       return r.exitCode == 0

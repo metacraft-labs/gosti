@@ -6,8 +6,8 @@
 # Host-independent unit tests.
 test all tests/unit/t_nimcache_is_worktree_local.nim
 test linux tests/unit/t_linux_process_pipe_ownership.nim
-# A launch whose exec fails is reaped before startProcess raises, and the
-# qemu-boot probe does not launch a binary that is missing.
+# A launch whose exec fails is reaped and leaves no descriptor open, and the
+# qemu-boot, libvirt and incus probes do not launch a binary that is missing.
 test linux tests/unit/t_failed_exec_leaves_no_zombie.nim
 test posix tests/unit/t_capability_probe_fd_hygiene.nim
 test all tests/unit/t_output_envelope.nim
@@ -269,7 +269,8 @@ test all tests/e2e/t_gosti_serve_sequential_crud.nim
 # unenrolled/expired/revoked/tampered identities are rejected. Hermetic (noop).
 test all tests/e2e/t_gosti_serve_enrollment.nim
 # Repeated authenticated /v1/info and /v1/manifest on a daemon whose PATH has
-# no backend binaries leave no zombie children. Hermetic (no hypervisor).
+# no backend binaries leave no zombie children and no extra open descriptors.
+# Hermetic (no hypervisor).
 test linux tests/e2e/t_gosti_serve_probe_leaves_no_zombie.nim
 
 # Backend contracts that do not require a live hypervisor.

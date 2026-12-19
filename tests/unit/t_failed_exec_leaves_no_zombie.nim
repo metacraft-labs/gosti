@@ -10,17 +10,25 @@
 ## `/v1/info` and `/v1/manifest`, so a host without one of the probed
 ## binaries collected one zombie per request.
 ##
+## The same failed launch must not leak descriptors either. startProcess
+## creates the three stdio pipes before the fork, and nothing closed them when
+## the launcher raised: six descriptors per failed launch, so a daemon that
+## probes a missing binary on every request ran out of descriptors.
+##
 ## No mocks. Real launches of real missing executables, and the zombie count
 ## is read from the kernel's process table. A positive control first proves
-## that the scan does see a real zombie child of this process.
+## that the scan does see a real zombie child of this process. Descriptors are
+## counted in /proc/self/fd, with a positive control that a real pipe is seen.
 ##
-## The second suite covers the qemu-boot availability probe: a missing
-## binary must answer "unavailable" without launching anything. Launches are
-## counted through the compat launcher's pipe hook, which fires for every
-## pipe the launcher creates.
+## The second suite covers the qemu-boot, libvirt and incus availability
+## probes: a missing binary must answer "unavailable" without launching
+## anything. Launches are counted through the compat launcher's pipe hook,
+## which fires for every pipe the launcher creates. Each has a positive
+## control that launches a present stand-in script, so the controls depend on
+## no host binary.
 {.define: gostiProcessPipeTest.}
 import std/[atomics, os, osproc, posix, strutils, tempfiles, unittest]
-import gosti/backends/qemu_boot
+import gosti/backends/[incus, libvirt, qemu_boot]
 
 when not declared(processPipeCreatedHook):
   {.error: "The Linux process-pipe compatibility module was not selected".}
@@ -47,6 +55,21 @@ proc zombieChildren(parent: int): seq[int] =
 
 proc missingCommand(): string =
   "gosti-test-no-such-command-" & $getCurrentProcessId()
+
+proc openDescriptors(): int =
+  ## Entries of /proc/self/fd. The directory handle walkDir holds while it
+  ## reads is counted on every call alike, so differences are exact.
+  for _ in walkDir("/proc/self/fd"):
+    inc result
+
+proc writeScript(path, body: string) =
+  writeFile(path, "#!/bin/sh\n" & body & "\n")
+  setFilePermissions(path, {fpUserRead, fpUserExec})
+
+proc fakeQemu(dir: string): string =
+  ## A stand-in that answers the qemu-boot probe's `--version` like qemu.
+  result = dir / "qemu-system-x86_64"
+  writeScript(result, "echo 'QEMU emulator version 0.0.0'")
 
 const Launches = 50
 
@@ -89,6 +112,37 @@ suite "failed launches are reaped":
           discard startProcess(work / "absent-executable", options = options)
     check zombieChildren(getCurrentProcessId()).len == 0
 
+  test "positive control: the descriptor count sees a real pipe":
+    let before = openDescriptors()
+    var fds: array[0..1, cint]
+    check posix.pipe(fds) == 0
+    check openDescriptors() == before + 2
+    discard posix.close(fds[0])
+    discard posix.close(fds[1])
+    check openDescriptors() == before
+
+  test "failed launches leave no descriptor open":
+    let work = createTempDir("gosti-no-exe-fd-", "")
+    defer: removeDir(work)
+    let before = openDescriptors()
+    # Every option set that creates stdio pipes, plus poParentStreams, which
+    # creates none and must not close the parent's own descriptors 0..2.
+    for options in [{poUsePath}, {poUsePath, poStdErrToStdOut},
+                    {poStdErrToStdOut}, {}, {poParentStreams}]:
+      for _ in 0 ..< Launches:
+        expect OSError:
+          discard startProcess(
+            if poUsePath in options: missingCommand()
+            else: work / "absent-executable",
+            options = options)
+    let after = openDescriptors()
+    check after == before
+    if after != before:
+      echo "descriptors before: ", before, ", after: ", after
+    # The parent's standard descriptors are still open.
+    for fd in 0.cint .. 2.cint:
+      check fcntl(fd, F_GETFD) >= 0
+
   test "the raised error still names the command and the OS error":
     try:
       discard startProcess(missingCommand(), options = {poUsePath})
@@ -97,15 +151,17 @@ suite "failed launches are reaped":
       check missingCommand() in e.msg
       check e.errorCode == ENOENT
 
-suite "qemu-boot availability probe":
+suite "backend availability probes":
   test "positive control: a probe of a present binary is counted":
+    let dir = createTempDir("gosti-fake-qemu-", "")
+    defer: removeDir(dir)
+    let fake = fakeQemu(dir)
     launcherPipes.store(0)
     processPipeCreatedHook = countPipe
     defer: processPipeCreatedHook = nil
-    # `true --version` exits 0 without saying "qemu", so the probe answers
-    # false, but only after it has launched the binary.
-    let b = newQemuBootBackend(qemuCmd = findExe("true"), probeTimeoutSec = 5)
-    check not b.probeAvailability()
+    let b = newQemuBootBackend(qemuCmd = fake, qemuImgCmd = fake,
+                               probeTimeoutSec = 5)
+    check b.probeAvailability()
     check launcherPipes.load() > 0
 
   test "a missing qemu binary is unavailable without a launch":
@@ -123,18 +179,46 @@ suite "qemu-boot availability probe":
     # The qemu binary is present here; only qemu-img is missing.
     let qemu = createTempDir("gosti-fake-qemu-", "")
     defer: removeDir(qemu)
-    let fake = qemu / "qemu-system-x86_64"
-    writeFile(fake, "#!/bin/sh\necho 'QEMU emulator version 0.0.0'\n")
-    setFilePermissions(fake, {fpUserRead, fpUserExec})
+    let fake = fakeQemu(qemu)
     launcherPipes.store(0)
     processPipeCreatedHook = countPipe
     defer: processPipeCreatedHook = nil
-    let present = newQemuBootBackend(qemuCmd = fake, qemuImgCmd = fake,
-                                     probeTimeoutSec = 5)
-    check present.probeAvailability()
-    check launcherPipes.load() > 0
-    launcherPipes.store(0)
     let b = newQemuBootBackend(qemuCmd = fake, qemuImgCmd = missingCommand(),
                                probeTimeoutSec = 5)
     check not b.probeAvailability()
+    check launcherPipes.load() == 0
+
+  test "positive control: present virsh and incus stand-ins are launched":
+    # Both stand-ins exit 1, so each probe answers false after a launch.
+    let dir = createTempDir("gosti-fake-clients-", "")
+    defer: removeDir(dir)
+    writeScript(dir / "virsh", "exit 1")
+    writeScript(dir / "incus", "exit 1")
+    processPipeCreatedHook = countPipe
+    defer: processPipeCreatedHook = nil
+    launcherPipes.store(0)
+    check not newLibvirtBackend(virshCmd = dir / "virsh").probeAvailability()
+    check launcherPipes.load() > 0
+    launcherPipes.store(0)
+    check not newIncusBackend(incusCmd = @[dir / "incus"]).probeAvailability()
+    check launcherPipes.load() > 0
+
+  test "a missing virsh is unavailable without a launch":
+    launcherPipes.store(0)
+    processPipeCreatedHook = countPipe
+    defer: processPipeCreatedHook = nil
+    for cmd in [missingCommand(), "/nonexistent/" & missingCommand()]:
+      let b = newLibvirtBackend(virshCmd = cmd)
+      for _ in 0 ..< Launches:
+        check not b.probeAvailability()
+    check launcherPipes.load() == 0
+
+  test "a missing incus client is unavailable without a launch":
+    launcherPipes.store(0)
+    processPipeCreatedHook = countPipe
+    defer: processPipeCreatedHook = nil
+    for cmd in [missingCommand(), "/nonexistent/" & missingCommand()]:
+      let b = newIncusBackend(incusCmd = @[cmd])
+      for _ in 0 ..< Launches:
+        check not b.probeAvailability()
     check launcherPipes.load() == 0

@@ -1642,6 +1642,10 @@ method probeAvailability*(b: LibvirtBackend): bool =
   ## socket-availability concerns that ``--backend auto`` callers may
   ## not have set up yet.
   when defined(linux):
+    # A virsh that is not installed is unavailable without a launch. serve
+    # probes every backend on each /v1/info and /v1/manifest request.
+    if findExe(b.virshCmd).len == 0:
+      return false
     try:
       let r = runProcessCapture(@[b.virshCmd, "--version"],
                                 timeoutSec = 5)
