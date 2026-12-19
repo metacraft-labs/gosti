@@ -13,6 +13,12 @@
 ## missing. The test makes repeated authenticated requests and then reads the
 ## kernel's process table for zombie children of the daemon.
 ##
+## The same failed launch used to leak the six ends of its three stdio pipes,
+## so the test also counts the daemon's open descriptors in /proc/<pid>/fd
+## before and after the requests. The probes no longer launch a missing
+## binary at all; the descriptor count also guards the launcher's cleanup if
+## a probe ever launches one again.
+##
 ## Mock policy: no hypervisor is involved. The daemon, the TCP transport, the
 ## bearer auth, the probes and the process launches are real. Topology is the
 ## self-exec one of the other serve gates: this binary re-execs itself as the
@@ -54,6 +60,16 @@ proc waitForPort(portFile: string, timeoutSec = 10.0): int =
         except ValueError: discard
     sleep(50)
   raise newException(IOError, "daemon did not report a port within timeout")
+
+proc openDescriptors(pid: int): seq[string] =
+  ## `fd -> target` for each descriptor the process holds, except sockets.
+  ## A worker can still be closing the connection of a request the client has
+  ## already read, so the socket count is not stable at any instant. Launcher
+  ## pipes, which are what a failed launch leaks, are not sockets.
+  for _, path in walkDir("/proc" / $pid / "fd"):
+    let target = try: expandSymlink(path) except OSError: "?"
+    if not target.startsWith("socket:"):
+      result.add(path.extractFilename & " -> " & target)
 
 proc zombieChildren(parent: int): seq[int] =
   ## Pids in state `Z` whose parent is `parent`, from `/proc/<pid>/stat`.
@@ -99,6 +115,11 @@ suite "t_gosti_serve_probe_leaves_no_zombie":
           discard
       let port = waitForPort(portFile)
       let client = newServeClient("127.0.0.1:" & $port, TestToken)
+      # One warm-up pair, so that descriptors the daemon opens once are in
+      # the baseline.
+      discard client.info()
+      discard client.manifest()
+      let fdsBefore = openDescriptors(daemon.processID)
 
       var probed = 0
       for i in 0 ..< Requests:
@@ -111,6 +132,15 @@ suite "t_gosti_serve_probe_leaves_no_zombie":
               inc probed
         discard client.manifest()
       check probed == 3
+      let fdsAfter = openDescriptors(daemon.processID)
+      check fdsAfter.len == fdsBefore.len
+      if fdsAfter.len != fdsBefore.len:
+        echo "daemon descriptors before: ", fdsBefore.len, ", after: ", fdsAfter.len
+        var added: seq[string]
+        for fd in fdsAfter:
+          if fd notin fdsBefore and added.len < 10:
+            added.add(fd)
+        echo "first new descriptors: ", added
       let zombies = zombieChildren(daemon.processID)
       check zombies.len == 0
       if zombies.len > 0:
