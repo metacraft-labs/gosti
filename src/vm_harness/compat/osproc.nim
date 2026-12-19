@@ -16,6 +16,10 @@
 ## on the errno the child reports without waiting for that child, and the
 ## caller receives no Process to wait on. The source is patched below so that
 ## the launcher reaps the child before it raises.
+##
+## The same failure leaks descriptors: startProcess creates the three stdio
+## pipes before the fork, and when the launcher raises, nothing closes them.
+## A second patch closes all six ends before the error propagates.
 import std/[compilesettings, linux, macros, os, posix, strutils]
 
 when defined(gostiProcessPipeTest):
@@ -48,24 +52,45 @@ proc reapFailedLaunch(pid: Pid) {.raises: [], gcsafe.} =
   while posix.waitpid(pid, status, 0) < 0 and errno == EINTR:
     discard
 
+proc closeFailedLaunchPipes(pipes: varargs[array[0..1, cint]]) {.raises: [].} =
+  ## The launch raised, so no Process owns these pipes and the caller cannot
+  ## close them. The child's copies die with the child. Linux releases the
+  ## descriptor even when close reports EINTR, so it is never retried.
+  for fds in pipes:
+    for fd in fds:
+      discard posix.close(fd)
+
 const
   failedExecReport = "      if sizeRead == sizeof(error):\n" &
     "        raiseOSError(OSErrorCode(error),\n"
   reapedFailedExecReport = "      if sizeRead == sizeof(error):\n" &
     "        reapFailedLaunch(pid)\n" &
     "        raiseOSError(OSErrorCode(error),\n"
+  forkLaunch = "    else:\n" &
+    "      pid = startProcessAuxFork(data)\n"
+  pipeClosingForkLaunch = "    else:\n" &
+    "      try:\n" &
+    "        pid = startProcessAuxFork(data)\n" &
+    "      except OSError as launchError:\n" &
+    "        if poParentStreams notin options:\n" &
+    "          closeFailedLaunchPipes(pStdin, pStdout, pStderr)\n" &
+    "        raise launchError\n"
 
 macro loadSelectedOsproc(): untyped =
   let source = querySetting(SingleValueSetting.libPath) / "pure" / "osproc.nim"
   # readFile uses the actual toolchain path. staticRead/include also apply
   # module overrides and would load this replacement recursively.
   let text = readFile(source)
-  # Refuse a toolchain whose launcher no longer has this shape, rather than
-  # silently building it without the reap.
+  # Refuse a toolchain whose launcher no longer has these shapes, rather than
+  # silently building it without the reap or the pipe cleanup.
   if text.count(failedExecReport) != 1:
     error("the fork launcher's exec-failure report is not where " &
       "compat/osproc.nim expects it in " & source)
-  result = parseStmt(text.replace(failedExecReport, reapedFailedExecReport),
-                     filename = source)
+  if text.count(forkLaunch) != 1:
+    error("startProcess's call of the fork launcher is not where " &
+      "compat/osproc.nim expects it in " & source)
+  let patched = text.replace(failedExecReport, reapedFailedExecReport).replace(
+    forkLaunch, pipeClosingForkLaunch)
+  result = parseStmt(patched, filename = source)
 
 loadSelectedOsproc()
