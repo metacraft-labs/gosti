@@ -79,6 +79,8 @@
 ## but ``probeAvailability`` returns false on non-Linux hosts.
 
 import std/[atomics, options, os, random, strutils, tables, times, xmlparser, xmltree]
+when defined(linux):
+  from std/posix import sysconf, SC_CLK_TCK
 when not defined(posix):
   import std/[osproc, streams, strtabs]
 import ../types
@@ -90,6 +92,7 @@ import ../ssh
 import ../cloud_init_seed
 import ../ephemeral_inventory
 import ../disk_growth
+import ../runquota_vm
 export disk_growth
 when defined(posix):
   import ../process_capture
@@ -171,6 +174,11 @@ type
       ## Domain name -> disk size (bytes) its guest volume must span, for every
       ## domain whose disk this backend grew beyond its golden. Consulted by
       ## ``startAndAwaitReady``, which grows the guest volume and verifies it.
+    qemuPidDir*: string
+      ## Where libvirt writes a running domain's ``<name>.pid`` (the QEMU
+      ## process). Empty: libvirt's own place for the connection --
+      ## ``$XDG_RUNTIME_DIR/libvirt/qemu/run`` for ``qemu:///session``,
+      ## ``/run/libvirt/qemu`` otherwise (``qemuPidFile``).
 
 const
   DefaultLibvirtImagePool* = "/var/lib/libvirt/images"
@@ -680,6 +688,33 @@ type
                                  ## guest's port 22. ``qemu:///session`` has no
                                  ## ``default`` network, so this is the only
                                  ## way to reach a firmware-boot guest there.
+    vsockCid*: uint32            ## the guest's vsock CID. 0 ⇒ no vsock device,
+                                 ## unless ``registerWithHostRunQuota`` asks
+                                 ## for one: then libvirt assigns a free CID.
+                                 ## Otherwise 3 .. 0xFFFFFFFE; a CID another
+                                 ## VM of the host holds fails the start.
+    registerWithHostRunQuota*: bool
+      ## Register the VM with the HOST's RunQuota daemon (``RUNQUOTA_SOCKET``
+      ## of this process, else the provisioned rendezvous) for its whole
+      ## life, as an Incus VM is (see ``runquota_vm``). After the domain is
+      ## defined and before its first start a holder (``runquota vm hold``)
+      ## registers the shape -- ``cpus`` vCPUs, and ``memoryMB`` plus
+      ## ``LibvirtQemuOverheadMiB`` -- and the
+      ## create waits until the host grants it; after the start it reports
+      ## the QEMU process and the vsock CID (the domain gets a vsock device),
+      ## and it releases the registration when that process exits. The host
+      ## holds the VM's memory the whole time and charges its vCPUs at their
+      ## full count unless a RunQuota daemon in the guest links to it over
+      ## vsock.
+    runquotaCommand*: seq[string]
+      ## The RunQuota client the holder runs; empty ⇒ ``GOSTI_RUNQUOTA_CMD``,
+      ## else ``runquota`` on ``PATH``.
+    runquotaSession*: string
+      ## The session group the registration is held in; empty ⇒ this
+      ## process's ``RUNQUOTA_SESSION``, if any.
+    runquotaWaitSec*: int
+      ## How long the create waits for the host's grant; 0 ⇒
+      ## ``DefaultRunQuotaVmWaitSec``.
 
 proc configDriveIsoPathFor*(b: LibvirtBackend, name: string): string =
   ## Per-job config-drive ISO path, named ``<domain>.config-drive.iso`` so
@@ -772,6 +807,14 @@ proc singleSocketVcpusArg*(cpus: int): string =
   ## The ``virt-install --vcpus`` value with the same 1-socket topology as
   ## ``singleSocketTopologyXml`` (see there for why).
   $cpus & ",sockets=1,cores=" & $cpus & ",threads=1"
+
+proc vsockDeviceXml*(cid: uint32): string =
+  ## A virtio vsock device: the CID ``cid``, or one libvirt picks when 0.
+  ## Through it a RunQuota daemon in the guest links to the host's.
+  let address =
+    if cid == 0'u32: "<cid auto='yes'/>"
+    else: "<cid auto='no' address='" & $cid & "'/>"
+  "    <vsock model='virtio'>\n      " & address & "\n    </vsock>\n"
 
 proc buildEphemeralDomainXml*(b: LibvirtBackend, spec: EphemeralCloneSpec,
                               overlayPath, serialLogPath: string): string =
@@ -905,6 +948,8 @@ proc buildEphemeralDomainXml*(b: LibvirtBackend, spec: EphemeralCloneSpec,
     "      <source path='" & serialLogPath & "'/>\n" &
     "      <target type='serial' port='0'/>\n" &
     "    </console>\n" &
+    (if spec.vsockCid != 0'u32 or spec.registerWithHostRunQuota:
+      vsockDeviceXml(spec.vsockCid) else: "") &
     "  </devices>\n" &
     "</domain>\n"
 
@@ -1104,6 +1149,11 @@ proc cleanupAcquiredDomain*(b: LibvirtBackend, selected: VmHandle,
     b.verifyNoOtherDomainUses(vm)
   b.stopAcquiredDomain(vm, vm.extra.getOrDefault("ephemeral") == "true" or
     vm.baseline == "<boot-from-media>")
+  # A VM registered with the host RunQuota daemon keeps its holder while
+  # the domain is DEFINED: the holder's probe reports a stopped domain as
+  # "may start again" and holds through its restart grace. So a kept domain
+  # is not reaped here (the holder follows a restart, or releases when its
+  # grace ends), and a removed one is reaped only after the undefine below.
   if not remove: return
   let current = b.cleanupOwner(vm)
   verifyCleanupArtifacts(vm, allowMissing = not current.present)
@@ -1115,6 +1165,12 @@ proc cleanupAcquiredDomain*(b: LibvirtBackend, selected: VmHandle,
       timeoutSec = 60)
   if b.cleanupOwner(vm).present:
     raise newException(GostiError, "acquired domain remains defined after undefine")
+  # The domain is gone: its holder's probe now says so, and the holder
+  # releases the registration and exits. A holder that does not is reported,
+  # not signalled -- it still releases when it sees the domain gone.
+  let holderProblem = reapVmHolderProblem(vm.name)
+  if holderProblem.len > 0:
+    stderr.writeLine("libvirt teardown: " & holderProblem)
   verifyCleanupArtifacts(vm, allowMissing = true)
   b.verifyNoOtherDomainUses(vm)
   for i in 0 ..< parseInt(vm.extra.getOrDefault("cleanupFileCount", "0")):
@@ -1182,6 +1238,169 @@ proc retainCreatedFirmware(b: LibvirtBackend, vm: var VmHandle,
 
 proc configuredSshAuth(b: LibvirtBackend): SshAuth
 
+const LibvirtVmProcessProbeScript* =
+  "export LC_ALL=C; uuid=$1; pidfile=$2; shift 2; " &
+  "ids=$(\"$@\" list --all --uuid) || exit 1; " &
+  "printf '%s\\n' \"$ids\" | grep -qx -- \"$uuid\" || exit 0; " &
+  "st=$(\"$@\" domstate \"$uuid\") || exit 1; " &
+  "case $st in running*|paused*|\"in shutdown\"*|pmsuspended*) " &
+  "p=$(cat \"$pidfile\" 2>/dev/null) || exit 1; " &
+  "[ -n \"$p\" ] || exit 1; echo \"$p\" ;; *) echo 0 ;; esac"
+  ## The probe a VM's RunQuota holder runs after the VM's process exits
+  ## (``runquota vm hold --restart-grace``): the QEMU pid while the domain
+  ## has a QEMU process (running, paused, shutting down or suspended to
+  ## memory), ``0`` while it is defined but has none, and nothing once it is
+  ## undefined. A failed ``virsh``, or a pid file that cannot be read while
+  ## QEMU should run, exits non-zero, which the holder retries. The UUID, the pid file and the virsh command are positional
+  ## arguments, never interpolated into the script.
+
+proc qemuPidFile*(b: LibvirtBackend, name: string): string =
+  ## The file libvirt writes a running domain's QEMU pid to: the user's
+  ## own for a local session (``localSessionUri``), else the system's.
+  let dir =
+    if b.qemuPidDir.len > 0: b.qemuPidDir
+    elif b.libvirtUri == "qemu:///session" or
+        b.libvirtUri == "qemu+unix:///session":
+      # libvirt's user runtime directory, else its user cache directory.
+      (if getEnv("XDG_RUNTIME_DIR").len > 0: getEnv("XDG_RUNTIME_DIR")
+       elif getEnv("XDG_CACHE_HOME").len > 0: getEnv("XDG_CACHE_HOME")
+       else: getHomeDir() / ".cache") / "libvirt" / "qemu" / "run"
+    else: "/run/libvirt/qemu"
+  dir / (name & ".pid")
+
+proc vmRestartProbe*(b: LibvirtBackend, uuid, name: string): seq[string] =
+  result = @["sh", "-c", LibvirtVmProcessProbeScript, "sh", uuid,
+    b.qemuPidFile(name)]
+  result.add(b.virshArgs(newSeq[string]()))
+
+proc parseVsockCid*(domainXml: string): uint32 =
+  ## The CID of a running domain's vsock device (libvirt writes the one it
+  ## assigned into the live XML), or 0 when it has none.
+  let xml = parseXml(domainXml)
+  let devices = xml.child("devices")
+  if devices == nil: return 0'u32
+  let vsock = devices.child("vsock")
+  if vsock == nil: return 0'u32
+  let cid = vsock.child("cid")
+  if cid == nil or cid.attr("address").len == 0: return 0'u32
+  try:
+    result = uint32(parseUInt(cid.attr("address")))
+  except ValueError:
+    result = 0'u32
+
+proc processStartedAt*(pid: int): float =
+  ## When process ``pid`` started, in seconds since the epoch, from
+  ## ``/proc/<pid>/stat`` (its start time in clock ticks since boot) and the
+  ## boot time in ``/proc/stat``; 0 when either cannot be read.
+  when defined(linux):
+    try:
+      let stat = readFile("/proc/" & $pid & "/stat")
+      # The fields after the command name, which may hold spaces and ")".
+      let fields = stat[stat.rfind(')') + 2 .. ^1].splitWhitespace()
+      let ticks = parseBiggestUInt(fields[19])  # field 22: starttime
+      var bootTime = 0'u64
+      for line in readFile("/proc/stat").splitLines():
+        if line.startsWith("btime "):
+          bootTime = parseBiggestUInt(line[6 .. ^1].strip())
+      if bootTime == 0'u64: return 0.0
+      result = float(bootTime) + float(ticks) / float(sysconf(SC_CLK_TCK))
+    except CatchableError:
+      result = 0.0
+  else:
+    result = 0.0
+
+proc qemuProcessProblem*(pid: int; startedAfter: float): string =
+  ## Why ``pid`` cannot be the QEMU of a domain started at ``startedAfter``
+  ## (seconds since the epoch), or "". A pid file can be stale, or name a
+  ## pid the kernel has since given to another process: the process must
+  ## run, be a QEMU (its command name), and have started no earlier than
+  ## the start of the domain (a second's margin for the clocks' grain).
+  ## A Nix-wrapped QEMU runs as ``.qemu-system-<arch>-wrapped``, so its
+  ## command name (cut to 15 bytes by the kernel) starts with ``.qemu``.
+  when defined(linux):
+    if pid <= 0 or not dirExists("/proc/" & $pid):
+      return "process " & $pid & " does not run"
+    var comm = ""
+    try: comm = readFile("/proc/" & $pid & "/comm").strip()
+    except CatchableError: return "process " & $pid & " has no command name"
+    if not (comm.startsWith("qemu") or comm.startsWith(".qemu")):
+      return "process " & $pid & " is " & comm & ", not a QEMU"
+    let at = processStartedAt(pid)
+    if at == 0.0:
+      return "process " & $pid & "'s start time cannot be read"
+    if at < startedAfter - 1.0:
+      return "process " & $pid & " started before the domain was started"
+    ""
+  else:
+    ""
+
+proc vmProcessAndCid*(b: LibvirtBackend, uuid, name: string;
+                      startedAfter: float): tuple[pid: int, cid: uint32] =
+  ## A running domain's QEMU process (libvirt's pid file) and vsock CID.
+  ## The pid is checked to be a QEMU that started no earlier than
+  ## ``startedAfter``, when the start was asked for (``qemuProcessProblem``).
+  let pidFile = b.qemuPidFile(name)
+  try:
+    result.pid = parseInt(readFile(pidFile).strip())
+  except CatchableError as e:
+    raise newGostiError($b.id, lpStartup,
+      "no QEMU pid for domain " & name & " in " & pidFile & ": " & e.msg)
+  let problem = qemuProcessProblem(result.pid, startedAfter)
+  if problem.len > 0:
+    raise newGostiError($b.id, lpStartup, "domain " & name & "'s pid file " &
+      pidFile & " names " & $result.pid & ", which is not its QEMU: " &
+      problem)
+  result.cid = parseVsockCid(b.checkedVirsh(["dumpxml", uuid]))
+
+const
+  LibvirtQemuOverheadMeasuredMiB* = 58
+    ## The most a domain's QEMU process was MEASURED to hold beyond the
+    ## guest's RAM: peak resident set (VmHWM) minus the RAM, with the RAM
+    ## allocated at the start. 58 MiB at 512 MiB of RAM, 55 MiB at 1024 MiB,
+    ## so it does not grow with the RAM. One shape: 2 vCPUs, a virtio vsock
+    ## device, a qcow2 overlay, user-mode networking, NO OS BOOTED
+    ## (docs/contributors/libvirt.md, "QEMU's own memory").
+  LibvirtQemuOverheadMiB* = 128
+    ## The memory a domain's QEMU process is CHARGED beyond the guest's RAM
+    ## when the VM is registered with the host RunQuota daemon: the measured
+    ## figure rounded up to 64 MiB, plus 64 MiB for what the measurement
+    ## could not see. With no OS booted, no device did any I/O: the block
+    ## layer's qcow2 caches and bounce buffers, the network's and the vsock
+    ## device's queues stayed unused. That 64 MiB is a margin chosen, not
+    ## measured; a guest that does heavy I/O can need more.
+
+proc localSessionUri*(uri: string): bool =
+  ## Whether ``uri`` is the calling user's own libvirt session on THIS host:
+  ## ``qemu:///session`` or ``qemu+unix:///session``. A remote one
+  ## (``qemu+ssh://host/session``) runs its VMs on another host.
+  uri == "qemu:///session" or uri == "qemu+unix:///session"
+
+proc ephemeralRegistrationProblem*(spec: EphemeralCloneSpec;
+                                   libvirtUri: string): string =
+  ## Why the spec's vsock or RunQuota fields cannot be used with the
+  ## connection ``libvirtUri``, or "".
+  if spec.registerWithHostRunQuota and not localSessionUri(libvirtUri):
+    # ONLY THE USER'S OWN SESSION ON THIS HOST. A lease books memory and
+    # CPUs on THIS host: a VM on another host (a remote connection) must
+    # not be charged here. A system connection's QEMU belongs to the system
+    # daemon, which gosti's VMs do not use.
+    return "registering with the host RunQuota daemon needs the local " &
+      "qemu:///session connection, not " & libvirtUri & ": a RunQuota " &
+      "lease books this host's memory and CPUs, so only a VM that runs " &
+      "here, in this user's session, is registered"
+  if spec.vsockCid != 0'u32 and
+      (spec.vsockCid <= 2'u32 or spec.vsockCid == 0xFFFF_FFFF'u32):
+    return "vsock CID " & $spec.vsockCid & " cannot be a guest's (3 .. " &
+      "4294967294)"
+  if not spec.registerWithHostRunQuota and
+      (spec.runquotaCommand.len > 0 or spec.runquotaSession.len > 0 or
+       spec.runquotaWaitSec != 0):
+    return "runquotaCommand, runquotaSession and runquotaWaitSec need " &
+      "registerWithHostRunQuota"
+  if spec.runquotaWaitSec < 0:
+    return "runquotaWaitSec must not be negative"
+  ""
+
 method provisionEphemeralClone*(b: LibvirtBackend,
                                 spec: EphemeralCloneSpec): VmHandle {.base.} =
   ## A fresh clone retains identity before its first lifecycle mutation.
@@ -1191,6 +1410,9 @@ method provisionEphemeralClone*(b: LibvirtBackend,
       raise newException(ValueError, "clone name and golden image are required")
     if not fileExists(spec.goldenImage):
       raise newException(IOError, "golden image does not exist: " & spec.goldenImage)
+    let registration = ephemeralRegistrationProblem(spec, b.libvirtUri)
+    if registration.len > 0:
+      raise newException(ValueError, registration)
     if b.inspectDomain(spec.name).present:
       raise newException(GostiError, "ephemeral domain already exists")
     let cloneBytes = planQcow2Clone(b.qemuImgCmd, spec.goldenImage,
@@ -1232,6 +1454,8 @@ method provisionEphemeralClone*(b: LibvirtBackend,
     for i in 0 ..< parseInt(result.extra.getOrDefault("cleanupFileCount", "0")):
       if result.extra["cleanupFile" & $i & "Identity"] == goldenIdentity:
         raise newException(IOError, "owned clone artifact aliases the golden image")
+    var holder: RunQuotaVmHolder
+    var holding = false
     try:
       var args = @[b.qemuImgCmd, "create", "-f", "qcow2", "-b",
         spec.goldenImage, "-F", "qcow2", overlay]
@@ -1251,8 +1475,33 @@ method provisionEphemeralClone*(b: LibvirtBackend,
       writeFile(xmlPath, xml)
       discard b.checkedVirsh(["define", xmlPath], timeoutSec = 60)
       discard b.cleanupOwner(result)
+      # THE HOST GRANTS THE VM'S SHAPE BEFORE IT BOOTS: a VM whose memory
+      # the host does not have does not start.
+      if spec.registerWithHostRunQuota:
+        let cpus = if spec.cpus > 0: spec.cpus else: 2
+        let mem = if spec.memoryMB > 0: spec.memoryMB else: 1024
+        try:
+          holder = startVmHolder(runquotaVmCommand(spec.runquotaCommand),
+            spec.name, uint32(cpus) * 1000'u32,
+            uint64(mem + LibvirtQemuOverheadMiB) shl 20,
+            spec.runquotaSession,
+            if spec.runquotaWaitSec > 0: spec.runquotaWaitSec
+            else: DefaultRunQuotaVmWaitSec,
+            b.vmRestartProbe(uuid, spec.name))
+        except RunQuotaVmError as e:
+          raise newGostiError($b.id, lpProvisioning, e.msg)
+        holding = true
+      let startAskedAt = epochTime()
       discard b.checkedVirsh(["start", uuid], timeoutSec = 120)
       discard b.cleanupOwner(result)
+      if holding:
+        let (pid, cid) = b.vmProcessAndCid(uuid, spec.name, startAskedAt)
+        try:
+          holder.reportVmStarted(pid, cid)
+        except RunQuotaVmError as e:
+          raise newGostiError($b.id, lpStartup, e.msg)
+        result.extra["runquotaLease"] = $holder.leaseId
+        if cid != 0'u32: result.extra["vsockCid"] = $cid
       b.retainCreatedFirmware(result, actual.uefiNvram)
       if spec.sshForwardPort > 0:
         b.ensureSshForward(uuid, spec.sshForwardPort)
@@ -1262,11 +1511,22 @@ method provisionEphemeralClone*(b: LibvirtBackend,
         result.sshAuth = b.configuredSshAuth()
         result.extra["sshForwardPort"] = $spec.sshForwardPort
     except CatchableError:
+      var cleanedUp = false
       try:
         b.retainCreatedFirmware(result, actual.uefiNvram)
         b.cleanupAcquiredDomain(result, true)
+        cleanedUp = true
       except CatchableError as cleanupError:
         stderr.writeLine("libvirt failed-clone cleanup refused: " & cleanupError.msg)
+      # A started holder was reaped by the cleanup once the domain stopped.
+      # One that never saw the VM's process is ended here, which releases --
+      # ONLY once the domain is gone: after a refused cleanup the VM may
+      # still run, so the holder is left to its probe, which keeps the VM
+      # charged while it runs, and is never signalled.
+      if holding and not holder.started:
+        let problem = holder.abandonVmHolder(endIt = cleanedUp)
+        if problem.len > 0:
+          stderr.writeLine("libvirt failed-clone cleanup: " & problem)
       raise
   else:
     raise newException(BackendUnavailableError,

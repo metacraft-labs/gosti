@@ -190,8 +190,24 @@ proc startVmHolder*(command: seq[string]; name: string; cpuMilli: uint32;
         discard p.exitedWithin(5000)
     p.close()
     raise failure
-  result = RunQuotaVmHolder(process: p, name: name,
-    leaseId: uint64(parseBiggestUInt(line[8 .. ^1].strip())))
+  var leaseId = 0'u64
+  try:
+    leaseId = uint64(parseBiggestUInt(line[8 .. ^1].strip()))
+  except ValueError:
+    # A grant whose lease id cannot be read: the holder is ended as for a
+    # refusal (stdin ending before a pid arrives releases it).
+    let failure = p.holderFailure("the RunQuota holder of VM " & name &
+      " answered an unreadable grant: " & line)
+    try:
+      p.inputStream.close()
+    except CatchableError:
+      discard
+    if not p.exitedWithin(5000):
+      p.terminate()
+      discard p.exitedWithin(5000)
+    p.close()
+    raise failure
+  result = RunQuotaVmHolder(process: p, name: name, leaseId: leaseId)
 
 proc reportVmStarted*(holder: var RunQuotaVmHolder; pid: int; vsockCid: uint32;
                       timeoutSec = 60) =
@@ -214,19 +230,42 @@ proc reportVmStarted*(holder: var RunQuotaVmHolder; pid: int; vsockCid: uint32;
   holder.started = true
   holders[holder.name] = holder
 
-proc abandonVmHolder*(holder: var RunQuotaVmHolder) =
-  ## The VM was not started (its create failed): end the holder, which
-  ## releases a registration no VM process stands behind.
+proc abandonVmHolder*(holder: var RunQuotaVmHolder;
+                      endIt = true): string {.discardable.} =
+  ## The VM's start was not reported (its create failed): close the
+  ## holder's stdin, which makes it ask its probe whether the VM runs.
+  ##
+  ## With ``endIt`` (the domain is known to be gone or never ran) the holder
+  ## is then waited for, and signalled if it lingers; the result says what
+  ## it did: "" when it exited 0, else a sentence naming its process. WITHOUT
+  ## ``endIt`` (the cleanup failed, so the VM may still run) it is never
+  ## signalled: it holds the VM's shape while its probe finds the VM
+  ## running, and stays registered, so the VM's later deletion reaps it.
   let p = holder.process
+  let pid = p.processID
   try:
     p.inputStream.close()
   except CatchableError:
     discard
+  if not endIt:
+    holders[holder.name] = holder
+    return ""
+  var signalled = false
   if not p.exitedWithin(10_000):
     p.terminate()
+    signalled = true
     discard p.exitedWithin(5000)
+  let code = if p.running(): -1 else: p.waitForExit()
   p.close()
   holders.del(holder.name)
+  if signalled:
+    result = "the RunQuota holder of VM " & holder.name & " (process " &
+      $pid & ") did not end within 10 s of its stdin closing and was " &
+      "sent SIGTERM" & (if code == -1: "; it still runs" else:
+        ", exit " & $code)
+  elif code != 0:
+    result = "the RunQuota holder of VM " & holder.name & " (process " &
+      $pid & ") exited " & $code
 
 proc reapVmHolder*(name: string; timeoutSec = 30): bool =
   ## After the VM ``name`` was deleted: wait for its holder to release and
@@ -242,6 +281,28 @@ proc reapVmHolder*(name: string; timeoutSec = 30): bool =
   let code = p.waitForExit()
   p.close()
   code == 0
+
+proc reapVmHolderProblem*(name: string; timeoutSec = 30): string =
+  ## ``reapVmHolder``, saying what went wrong: "" when VM ``name`` had no
+  ## holder or its holder released and exited 0; otherwise a sentence
+  ## naming the holder's process and what it did.
+  if not holders.hasKey(name):
+    return ""
+  let pid = holders[name].process.processID
+  let lease = holders[name].leaseId
+  let p = holders[name].process
+  holders.del(name)
+  if not p.exitedWithin(timeoutSec * 1000):
+    return "the RunQuota holder of VM " & name & " (process " & $pid &
+      ", lease " & $lease & ") did not exit within " & $timeoutSec &
+      " s; it is left running and releases when its probe finds the " &
+      "domain gone"
+  let code = p.waitForExit()
+  p.close()
+  if code != 0:
+    return "the RunQuota holder of VM " & name & " (process " & $pid &
+      ", lease " & $lease & ") exited " & $code
+  ""
 
 proc vmHolderLease*(name: string): uint64 =
   ## The RunQuota lease holding VM ``name``, or 0.

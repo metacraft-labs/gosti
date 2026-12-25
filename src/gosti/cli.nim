@@ -217,6 +217,9 @@ type
     incusRegisterHostRunQuota*: bool ## ``--incus-register-host-runquota`` —
                                  ## VM only: hold the VM's shape on the host
                                  ## RunQuota daemon for its life.
+    libvirtRegisterHostRunQuota*: bool ## ``--libvirt-register-host-runquota``
+                                 ## — hold a libvirt VM's shape on the host
+                                 ## RunQuota daemon for its life.
     kernel*: string              ## ``--kernel <path>`` — optional direct-kernel
                                  ## boot bzImage for the ephemeral clone (the
                                  ## tiny Linux golden). Omit for a disk-bootable
@@ -618,6 +621,16 @@ Common flags:
                                   counts its vCPUs at full shape unless the
                                   guest's RunQuota daemon links over vsock.
                                   --incus-runquota-session names the group.
+  --libvirt-register-host-runquota
+                                  libvirt run --ephemeral only: the same for
+                                  a libvirt VM. The domain gets a vsock
+                                  device (libvirt assigns the CID), and its
+                                  shape (--cpus vCPUs, --memory-mb plus
+                                  QEMU's own 128 MiB) is
+                                  registered before its first start; the
+                                  group is this process's RUNQUOTA_SESSION.
+                                  Local qemu:///session only. The VM is
+                                  charged, not held to the lease's limits.
   --cpus/--memory-mb (Incus)      With run --ephemeral --backend incus, set
                                   the container's limits.cpu (a CPU count)
                                   and limits.memory (MiB) before first start.
@@ -1088,6 +1101,9 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
     of "--incus-register-host-runquota":
       result.incusRegisterHostRunQuota = true
       inc i
+    of "--libvirt-register-host-runquota":
+      result.libvirtRegisterHostRunQuota = true
+      inc i
     of "--incus-cpu-idle":
       result.incusCpuIdle = true
       inc i
@@ -1401,6 +1417,12 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
   if result.incusRegisterHostRunQuota and not result.incusVm:
     raise newException(ValueError,
       "--incus-register-host-runquota requires --incus-vm")
+  if result.libvirtRegisterHostRunQuota and
+      (result.subcommand != "run" or not result.ephemeral or
+       result.backend.toLowerAscii() != $biLibvirt):
+    raise newException(ValueError,
+      "--libvirt-register-host-runquota requires run --ephemeral --backend " &
+      "libvirt")
   if result.incusCpuIdle or result.incusMemoryLowMB != 0:
     if result.subcommand != "run" or not result.ephemeral or
        result.backend.toLowerAscii() != $biIncus:
@@ -2541,7 +2563,8 @@ proc cmdRunEphemeral(opts: CliOpts): int =
     uefiNvram: uefiNvram,
     diskGB: effectiveDiskGB(opts),
     diskGBDefaulted: opts.diskGB <= 0,
-    sshForwardPort: sshForwardPort)
+    sshForwardPort: sshForwardPort,
+    registerWithHostRunQuota: opts.libvirtRegisterHostRunQuota)
   if sshForwardPort != 0 and not opts.keepEphemeral:
     # SSH probe: boot, wait for SSH, run the command, tear down.
     logEvent(opts.logFormat, "info", "ephemeral clone: boot",
