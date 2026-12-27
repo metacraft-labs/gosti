@@ -52,6 +52,17 @@ jobs:
       preferred: ubuntu-24.04
       fallback: '["self-hosted","linux","x64"]'
 
+  # Native Linux ARM64 runs on GitHub's hosted runner. The jobs it routes
+  # name no secret, and their token can only read.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   reprobuild:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [choose-linux, choose-macos, choose-windows, choose-windows-arm]
@@ -61,16 +72,13 @@ jobs:
       matrix:
         runner:
           - [self-hosted, linux, x64]
-          - [self-hosted, linux, arm64]
           - [self-hosted, macos, arm64, nix-darwin]
           - [self-hosted, windows, x64]
           - [self-hosted, windows, arm64]
     # Source bootstrap exceeds the current Tart guest's writable storage.
     # The native nix-darwin class retains every test; owner zah. The follow-up
     # is tracked internally.
-    # Temporary native Linux ARM64 migration for this build/test job; owner: zah.
-    # The follow-up is tracked internally.
-    runs-on: ${{ contains(matrix.runner, 'windows') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-windows.outputs.runs_on) || contains(matrix.runner, 'windows') && contains(matrix.runner, 'arm64') && fromJSON(needs.choose-windows-arm.outputs.runs_on) || contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || contains(matrix.runner, 'linux') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-linux.outputs.runs_on) || (contains(matrix.runner, 'linux') && contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || matrix.runner) }}
+    runs-on: ${{ contains(matrix.runner, 'windows') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-windows.outputs.runs_on) || contains(matrix.runner, 'windows') && contains(matrix.runner, 'arm64') && fromJSON(needs.choose-windows-arm.outputs.runs_on) || contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || contains(matrix.runner, 'linux') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-linux.outputs.runs_on) || matrix.runner }}
     env:
       # Reprobuild and its monitor currently target x64 on Windows, including
       # the existing emulated lane on ARM64 hosts. Native release payloads
@@ -80,15 +88,7 @@ jobs:
     # at 63680f8 before product tests began. Keep the full test matrix.
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Mint installation token
-        id: ci-token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Layer-GC and disk-size tests require real qcow2 images on every OS.
       # Keep the existing x64-emulation contract on Windows ARM64 hosts.
@@ -121,27 +121,14 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
-          gh-token: ${{ steps.ci-token.outputs.token }}
-          # The App credentials start the action's job-scoped credential
-          # broker. Without it the Nix GitHub credential is gh-token, an
-          # installation token that expires an hour after it is minted, and a
-          # runner that must build repro from source can spend longer than
-          # that inside this step: the flake fetch at the end then fails with
-          # 401. The broker re-mints the token before it expires.
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # The job's own token, which can only read: everything the job reads
+          # is public, and this token lasts as long as the job.
+          gh-token: ${{ github.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
-
-      - name: Refresh authentication before Repro build
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@bcd29c631ff01fbd0e577c5f96e5f9d5211fed26
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: Repro build
         shell: bash
@@ -155,13 +142,6 @@ jobs:
           else
             dev-exec repro build --tool-provisioning=nix 2>&1 | tee test-logs/repro-build.log
           fi
-
-      - name: Refresh authentication before Repro test
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@bcd29c631ff01fbd0e577c5f96e5f9d5211fed26
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: Repro test
         shell: bash
@@ -248,7 +228,7 @@ jobs:
       - name: Upload logs
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reprobuild-logs-${{ join(matrix.runner, '-') }}
           path: test-logs/
@@ -265,3 +245,50 @@ jobs:
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
           access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+
+  reprobuild-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: choose-linux-arm64
+    permissions:
+      contents: read
+    name: Repro build/test (self-hosted-linux-arm64)
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup reprobuild environment
+        # The engine is the organisation's reprobuild pin, as in the job above.
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: reprobuild
+          # The job's own token, which can only read: everything the job reads
+          # is public.
+          gh-token: ${{ github.token }}
+
+      - name: Repro build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p test-logs
+          dev-exec repro build --tool-provisioning=nix 2>&1 | tee test-logs/repro-build.log
+
+      - name: Repro test
+        shell: bash
+        run: |
+          set -euo pipefail
+          dev-exec repro test --tool-provisioning=nix 2>&1 | tee test-logs/repro-test.log
+
+      - name: Upload logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reprobuild-logs-self-hosted-linux-arm64
+          path: |
+            test-logs/
+            .repro/build/*/build-failure-report.json
+            .repro/build/*/build-engine-cache/actions/
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: warn
