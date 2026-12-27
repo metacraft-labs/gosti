@@ -106,8 +106,12 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          # No S3 credential on pull requests, and none on a GitHub-hosted
+          # macOS leg (choose-macos reports `hosted`; anything other than
+          # "false" is treated as hosted), which cannot reach the store. With
+          # empty keys the action skips the mirror and succeeds.
+          access-key-id: ${{ github.event_name != 'pull_request' && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
 
   nix-build:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -146,8 +150,12 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          # No S3 credential on pull requests, and none on a GitHub-hosted
+          # macOS leg (choose-macos reports `hosted`; anything other than
+          # "false" is treated as hosted), which cannot reach the store. With
+          # empty keys the action skips the mirror and succeeds.
+          access-key-id: ${{ github.event_name != 'pull_request' && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(contains(matrix.runner, 'macos') && needs.choose-macos.outputs.hosted != 'false') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
 
   nix-build-linux-arm64:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
