@@ -129,6 +129,19 @@ proc indexOf(lines: seq[string], prefix: string): int =
     if l.startsWith(prefix): return i
   -1
 
+type BaselineKeepingBackend = ref object of VmBackend
+  ## Like hyperv and libvirt with a baseline VM: delete only stops it.
+
+method provisionBaseline(b: BaselineKeepingBackend, spec: BaselineSpec) = discard
+method revertToBaseline(b: BaselineKeepingBackend, baselineName: string): VmHandle =
+  VmHandle(backend: b, name: baselineName)
+method startAndAwaitReady(b: BaselineKeepingBackend, vm: VmHandle,
+                          timeoutSec: int = 120) = discard
+method stopAndCleanup(b: BaselineKeepingBackend, vm: VmHandle,
+                      deleteVm: bool = true) = discard
+method instancePresence(b: BaselineKeepingBackend, vm: VmHandle): InstancePresence =
+  ipStopped
+
 proc params(name = ""): CrudParams =
   CrudParams(name: name, guestOs: goLinux, guestArch: gaX86_64,
              env: initTable[string, string]())
@@ -390,6 +403,14 @@ suite "incus crud create: argv through the façade (fake incus)":
       check runCrud(session(exe, store), "get_vm", params("vm6")).exitCode == 3
     else:
       skip()
+
+  test "delete_vm succeeds on a backend that keeps its baseline VM":
+    let b = BaselineKeepingBackend(id: biNoop)
+    let s = newCrudSession(b)
+    check runCrud(s, "create_vm", params("vm7")).exitCode == 0
+    check b.instancePresence(VmHandle(name: "vm7")) == ipStopped
+    check runCrud(s, "delete_vm", params("vm7")).exitCode == 0
+    check runCrud(s, "get_vm", params("vm7")).exitCode == 3
 
   test "the CLI guard lets --user-data / --mount through for incus":
     let b: VmBackend = newIncusBackend()

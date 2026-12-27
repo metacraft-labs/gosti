@@ -441,7 +441,8 @@ proc deleteVm(session: CrudSession, p: CrudParams): JsonNode =
     var presence = ipUnknown
     try: presence = session.backend.instancePresence(rec.handle)
     except CatchableError: discard
-    if presence in {ipRunning, ipStopped}:
+    if session.backend.deleteRemovesInstance() and
+        presence in {ipRunning, ipStopped}:
       raise newCrudError(cekBackendError,
         "vm '" & p.name & "' was not deleted: the backend still reports it " &
         $presence)

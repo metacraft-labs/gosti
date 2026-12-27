@@ -3132,6 +3132,8 @@ method revertToBaseline*(b: IncusBackend, baselineName: string): VmHandle =
     "incus has no baseline revert for '" & baselineName & "': the " &
     "container is gone; delete_vm it and create_vm again")
 
+method deleteRemovesInstance*(b: IncusBackend): bool = true
+
 method keepsInstanceOnStop*(b: IncusBackend): bool =
   ## ``stopAndCleanup(deleteVm = false)`` is ``incus stop --force``: the
   ## container (and its owner token) stays, and ``startAndAwaitReady`` boots
