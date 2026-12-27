@@ -49,6 +49,7 @@ jobs:
       fallback: '["self-hosted","linux","x64"]'
 
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [choose-linux, choose-macos]
     name: Lint (${{ join(matrix.runner, '-') }})
     strategy:
@@ -96,6 +97,7 @@ jobs:
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
 
   nix-build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [choose-linux, choose-macos]
     name: Nix Build (${{ join(matrix.runner, '-') }})
     strategy:
