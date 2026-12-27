@@ -32,8 +32,8 @@ suite "Incus create tuning":
     for n in ["VMH_INCUS_INIT_TIMEOUT_SEC", "VMH_INCUS_CONFIG_TIMEOUT_SEC",
               "VMH_INCUS_START_TIMEOUT_SEC", "VMH_INCUS_CREATE_CONCURRENCY"]:
       delEnv(n)
-    check incusInitTimeoutSec() == 600
-    check incusConfigTimeoutSec() == 120
+    check incusInitTimeoutSec() == 900
+    check incusConfigTimeoutSec() == 600
     check incusStartTimeoutSec() == 300
     check incusCreateConcurrency() == 0
 
@@ -46,6 +46,12 @@ suite "Incus create tuning":
       check incusConfigTimeoutSec() == DefaultIncusConfigTimeoutSec)
     withEnv("VMH_INCUS_CREATE_CONCURRENCY", " 2 ", proc () =
       check incusCreateConcurrency() == 2)
+
+  test "a longer init limit does not lengthen the wait for a slot":
+    withEnv("VMH_INCUS_INIT_TIMEOUT_SEC", "1800", proc () =
+      check incusCreateSlotWaitSec() == IncusCreateSlotWaitMaxSec)
+    withEnv("VMH_INCUS_INIT_TIMEOUT_SEC", "30", proc () =
+      check incusCreateSlotWaitSec() == 30)
 
   test "unlimited concurrency takes no slot":
     check acquireCreateSlot("img", 0, 1) == -1

@@ -445,7 +445,11 @@ proc execVm(session: CrudSession, p: CrudParams): JsonNode =
   # PR-3: fold --cwd/--run-as/--timeout into a portable argv wrap before the
   # backend ever sees it. No VmBackend change — the guest runs the wrapper.
   let argv = wrapExecArgv(p.argv, p.cwd, p.runAs, p.execTimeoutSec)
-  let r = session.backend.execInGuest(handle, p.env, argv)
+  # ``--timeout`` is enforced in the guest, and 0 means none. The host allows
+  # a minute more, for a guest or client that does not come back.
+  let hostLimit = if p.execTimeoutSec > 0: p.execTimeoutSec + 60 else: 0
+  let r = session.backend.execInGuest(handle, p.env, argv,
+                                      timeoutSec = hostLimit)
   %*{
     "exit_code": r.exitCode,
     "stdout": r.stdout,

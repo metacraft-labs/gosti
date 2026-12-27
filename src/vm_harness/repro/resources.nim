@@ -203,13 +203,19 @@ proc containerObserve(inst: ResourceInstance;
   else:
     result.present = false
 
+proc requireEnded(r: ExecResult, address: string) =
+  ## A destroy that ran into its time limit must not be recorded as absent.
+  if r.exitCode == -1:
+    raise newException(CatchableError,
+      "destroying '" & address & "': " & r.stderr)
+
 proc containerApply(inst: ResourceInstance; action: ResourceActionKind;
                     observed: ObservedState): ResourceBinding {.nimcall.} =
   let a = containerAttrs(inst)
   let b = backend()
   case action
   of rakDestroy:
-    discard b.deleteContainer(inst.address)
+    requireEnded(b.deleteContainer(inst.address), inst.address)
     result = ResourceBinding(
       address: inst.address, typeId: inst.typeId,
       resourceId: inst.address, postWriteDigest: containerDigest(inst),
@@ -271,7 +277,9 @@ proc execApply(inst: ResourceInstance; action: ResourceActionKind;
       resourceId: execIdentity(inst), postWriteDigest: execDigest(inst),
       present: false)
   let b = backend()
-  let r = b.execInGuest(handleFor(a.container), initTable[string, string](), a.run)
+  # The resource has no timeout attribute, so the command gets no limit.
+  let r = b.execInGuest(handleFor(a.container), initTable[string, string](),
+                        a.run, timeoutSec = 0)
   if r.exitCode != 0:
     raise newException(CatchableError,
       "vm_harness.exec '" & inst.address & "' in container '" & a.container &
@@ -381,7 +389,7 @@ proc networkApply(inst: ResourceInstance; action: ResourceActionKind;
   let a = networkAttrs(inst)
   let b = backend()
   if action == rakDestroy:
-    discard b.deleteNetwork(inst.address)
+    requireEnded(b.deleteNetwork(inst.address), inst.address)
     return ResourceBinding(
       address: inst.address, typeId: inst.typeId,
       resourceId: inst.address, postWriteDigest: networkDigest(inst),
@@ -452,7 +460,7 @@ proc nicApply(inst: ResourceInstance; action: ResourceActionKind;
   let a = nicAttrs(inst)
   let b = backend()
   if action == rakDestroy:
-    discard b.removeDevice(a.container, a.device)
+    requireEnded(b.removeDevice(a.container, a.device), inst.address)
     return ResourceBinding(
       address: inst.address, typeId: inst.typeId,
       resourceId: nicIdentity(inst), postWriteDigest: nicDigest(inst),
@@ -514,7 +522,9 @@ proc checkApply(inst: ResourceInstance; action: ResourceActionKind;
       resourceId: checkIdentity(inst), postWriteDigest: checkDigest(inst),
       present: false)
   let b = backend()
-  let r = b.execInGuest(handleFor(a.container), initTable[string, string](), a.run)
+  # The resource has no timeout attribute, so the command gets no limit.
+  let r = b.execInGuest(handleFor(a.container), initTable[string, string](),
+                        a.run, timeoutSec = 0)
   # ASSERT the expectation. Any mismatch RAISES so reconcile FAILS (the whole
   # point of a smoke-check: a wrong result must surface, not pass silently).
   if r.exitCode != a.expectExit:

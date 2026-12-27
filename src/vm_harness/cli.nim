@@ -1662,7 +1662,7 @@ proc cmdRunEphemeralIncus(opts: CliOpts): int =
       ib.injectAndRunBootstrap(vm, userData)
     let probeCmd = if opts.cmd.len > 0: opts.cmd else: @["true"]
     let r = ib.execInGuest(vm, initTable[string, string](), probeCmd,
-                           timeoutSec = readyTimeout)
+      timeoutSec = (if opts.timeoutSec > 0: opts.timeoutSec else: 600))
     if r.exitCode == 0:
       logEvent(opts.logFormat, "info", "ephemeral probe: ok",
                {"cmd": probeCmd.join(" "), "stdout": r.stdout.strip()})
@@ -2530,7 +2530,7 @@ proc cmdInstance(opts: CliOpts): int =
         "instance exec requires a command after <name>")
     backend.startAndAwaitReady(vm, timeout)
     let r = backend.execInGuest(vm, opts.envPairs, opts.cmd[2 .. ^1],
-                                timeoutSec = timeout)
+      timeoutSec = (if opts.timeoutSec > 0: opts.timeoutSec else: 600))
     stdout.write(r.stdout)
     stderr.write(r.stderr)
     return r.exitCode

@@ -37,7 +37,7 @@
 ## real code.
 
 import std/[os, strutils, tempfiles, unittest]
-import vm_harness/ephemeral_inventory
+import vm_harness/[ephemeral_inventory, types]
 import vm_harness/backends/incus
 
 const OpId = "7b1c2d3e-0000-4000-8000-0123456789ab"
@@ -72,14 +72,24 @@ proc fakeIncus(work: string; createOpEndsAfterWaits = 0): string =
     "    t=$2; [ \"$t\" = '--force' ] && t=$3\n" &
     "    sed \"s/^$t,.*/$t,STOPPED/\" \"$W/containers\" > \"$W/c.tmp\"\n" &
     "    mv \"$W/c.tmp\" \"$W/containers\"; exit 0 ;;\n" &
+    # The daemon's create outlives the client: `op` stays when init is killed.
+    "  init)\n" &
+    "    echo \"$3\" > \"$W/op\"; echo \"$3,STOPPED\" >> \"$W/containers\"\n" &
+    "    echo \"Creating $3\"; exec sleep 20 ;;\n" &
+    "  info) grep -q \"^$2,\" \"$W/containers\"; exit $? ;;\n" &
     "  operation)\n" &
     "    case \"$2\" in\n" &
-    "      list) [ -e \"$W/op\" ] && echo '" & OpId &
+    "      list) [ -e \"$W/deaf\" ] && { rm \"$W/deaf\"; " &
+    "echo 'Error: timeout' >&2; exit 1; }\n" &
+    "        [ -e \"$W/op\" ] && echo '" & OpId &
     ",task,Creating instance,RUNNING,NO,2026/11/06 07:24 EET'; exit 0 ;;\n" &
     "      show) [ -e \"$W/op\" ] && printf 'id: %s\\nresources:\\n  instances:\\n    - /1.0/instances/%s\\nmay_cancel: false\\n' \"$3\" \"$(cat \"$W/op\")\"; exit 0 ;;\n" &
     "      delete) echo 'Error: This operation can'\\''t be cancelled' >&2; exit 1 ;;\n" &
     "    esac; exit 0 ;;\n" &
     "  query)\n" &
+    "    for l in \"$W\"/*.lock; do [ -e \"$l\" ] && { flock -n \"$l\" true " &
+    "&& echo free || echo held; } > \"$W/slot-during-wait\"; done\n" &
+    "    [ -e \"$W/stuck\" ] && { echo 'timeout' >&2; exit 1; }\n" &
     "    rm -f \"$W/op\"; echo 'Error: not found' >&2; exit 1 ;;\n" &
     "  delete)\n" &
     "    t=$2; [ \"$t\" = '--force' ] && t=$3\n" &
@@ -135,3 +145,60 @@ suite "incus teardown while the create operation is still running (TF1)":
       ib.destroyContainerVerified("garm-ab", budgetSec = 5,
         sleeper = proc (ms: int) = discard)
     check "query" notin readFile(work / "log")
+
+  proc killedCreate(work: string): string =
+    ## Create garm-x through the real create path; the client is killed at a
+    ## 2 s limit while the fake daemon's operation goes on. Returns the error.
+    writeFile(work / "containers", "garm-other,RUNNING\n")
+    putEnv("VMH_INCUS_INIT_TIMEOUT_SEC", "2")
+    putEnv("VMH_INCUS_CREATE_CONCURRENCY", "1")
+    putEnv("VMH_INCUS_CREATE_LOCK_DIR", work)
+    putEnv("VMH_INCUS_KILLED_CREATE_WAIT_SEC", "4")
+    defer:
+      delEnv("VMH_INCUS_KILLED_CREATE_WAIT_SEC")
+      delEnv("VMH_INCUS_INIT_TIMEOUT_SEC")
+      delEnv("VMH_INCUS_CREATE_CONCURRENCY")
+    try:
+      discard IncusBackend(newIncusBackend(@[fakeIncus(work)]))
+        .provisionEphemeralClone(EphemeralIncusSpec(
+          name: "garm-x", baseImage: "img", securityNesting: true))
+    except VmHarnessError as e: result = e.msg
+
+  proc slotIsFree(): bool =
+    let slot = acquireCreateSlot("img", 1, 0, failOpen = false)
+    releaseCreateSlot(slot)
+    slot >= 0
+
+  test "a create killed at its limit waits for incusd, then cleans up":
+    let work = createTempDir("vmh-killed-create", "")
+    defer: removeDir(work)
+    defer: delEnv("VMH_INCUS_CREATE_LOCK_DIR")
+    check "timed out after 2s" in killedCreate(work)
+    # the slot was still taken while incusd was creating
+    if findExe("flock").len > 0:     # util-linux; not on macOS
+      check readFile(work / "slot-during-wait").strip() == "held"
+    check slotIsFree()
+    check readFile(work / "containers") == "garm-other,RUNNING\n"
+
+  test "an incusd that does not answer at first is asked again":
+    let work = createTempDir("vmh-killed-create-deaf", "")
+    defer: removeDir(work)
+    defer: delEnv("VMH_INCUS_CREATE_LOCK_DIR")
+    writeFile(work / "deaf", "")
+    check "timed out after 2s" in killedCreate(work)
+    check not fileExists(work / "deaf")
+    check readFile(work / "containers") == "garm-other,RUNNING\n"
+
+  test "a create that outlives that wait is removed by the later teardown":
+    let work = createTempDir("vmh-killed-create-stuck", "")
+    defer: removeDir(work)
+    defer: delEnv("VMH_INCUS_CREATE_LOCK_DIR")
+    writeFile(work / "stuck", "")
+    check "timed out after 2s" in killedCreate(work)
+    check fileExists(work / "op")              # incusd is still at it ...
+    check "garm-x,STOPPED" in readFile(work / "containers")
+    check slotIsFree()                         # ... and the lane is not closed
+    removeFile(work / "stuck")
+    IncusBackend(newIncusBackend(@[fakeIncus(work)])).destroyContainerVerified(
+      "garm-x", budgetSec = 240, sleeper = proc (ms: int) = discard)
+    check readFile(work / "containers") == "garm-other,RUNNING\n"
