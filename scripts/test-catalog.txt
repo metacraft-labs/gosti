@@ -47,6 +47,9 @@ test all tests/unit/t_cli_probe.nim
 test all tests/unit/t_cli_boot.nim
 test all tests/unit/t_cli_incus.nim
 test all tests/unit/t_incus_create_tuning.nim
+test all tests/unit/t_incus_create_slots_hold.nim
+# TF1/TF2: a stateful fake incus (shell script) refuses delete during a create.
+test posix tests/unit/t_incus_delete_during_create.nim
 # GARM instance-lifecycle gate: `ephemeral-list` makes kept ephemeral
 # instances visible and fails CLOSED (an unenumerable backend is an error,
 # never an empty list), and incus `ephemeral-destroy` retries a transiently
