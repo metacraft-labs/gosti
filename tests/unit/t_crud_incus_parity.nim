@@ -86,7 +86,7 @@ case "$cmd" in
       *) cat "$state/c/$name/.state" ;;
     esac
     exit 0 ;;
-  delete) [ "$1" = "--force" ] && shift; rm -rf "$state/c/$1"; exit 0 ;;
+  delete) [ -e "$state/refuse-delete" ] && exit 1; [ "$1" = "--force" ] && shift; rm -rf "$state/c/$1"; exit 0 ;;
   exec) exit 0 ;;
 esac
 exit 0
@@ -370,6 +370,24 @@ suite "incus crud create: argv through the façade (fake incus)":
       check runCrud(session(exe, store), "delete_vm", params("vm5")).exitCode == 0
       check not dirExists(dir / "c" / "vm5")            # no residue after stop+delete
       check runCrud(session(exe, store), "get_vm", params("vm5")).exitCode == 3
+    else:
+      skip()
+
+  test "delete_vm keeps the record of a container it could not delete":
+    when defined(linux):
+      let (dir, exe) = fakeIncus()
+      let store = createTempDir("gosti-crud-store-", "")
+      defer:
+        removeDir(dir)
+        removeDir(store)
+      check runCrud(session(exe, store), "create_vm", params("vm6")).exitCode == 0
+      writeFile(dir / "refuse-delete", "")
+      check runCrud(session(exe, store), "delete_vm", params("vm6")).exitCode == 5
+      check dirExists(dir / "c" / "vm6")
+      check runCrud(session(exe, store), "get_vm", params("vm6")).exitCode == 0
+      removeFile(dir / "refuse-delete")
+      check runCrud(session(exe, store), "delete_vm", params("vm6")).exitCode == 0
+      check runCrud(session(exe, store), "get_vm", params("vm6")).exitCode == 3
     else:
       skip()
 

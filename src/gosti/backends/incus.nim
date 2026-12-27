@@ -49,11 +49,14 @@
 ## on any host so the small unit tests can run anywhere; ``probeAvailability``
 ## returns false on non-Linux hosts / when ``incus`` is absent.
 
-import std/[json, options, os, osproc, streams, strtabs,
+import std/[json, options, os, osproc, strtabs,
             strutils, sysrand, tables, times]
+when not defined(posix):
+  import std/streams
 import ../types
 import ../auto
 import ../ephemeral_inventory
+import ../process_capture
 import ../runquota_vm
 import ../runquota_rendezvous
 export runquota_rendezvous
@@ -357,7 +360,8 @@ proc runProcessCapture(cmd: seq[string], cwd: string = "",
                        stdinData: string = ""): ExecResult =
   if cmd.len == 0:
     raise newException(ValueError, "runProcessCapture: empty cmd")
-  let start = epochTime()
+  when not defined(posix):
+    let start = epochTime()
   var procEnv: StringTableRef = nil
   if env.len > 0:
     procEnv = newStringTable(modeStyleInsensitive)
@@ -373,42 +377,46 @@ proc runProcessCapture(cmd: seq[string], cwd: string = "",
   # from a non-tty stdin block forever on EOF. ``incus create``/``launch`` does
   # exactly this — ``cmd/incus/create.go`` calls ``io.ReadAll(os.Stdin)`` when
   # stdin is not a terminal — so an un-closed stdin wedges every launch
-  # indefinitely (the read loop below then never sees the deadline because the
-  # blocking read never returns). Closing stdin gives the child immediate EOF.
-  block:
-    let s = p.inputStream
-    if s != nil:
-      try:
-        if stdinData.len > 0:
-          s.write(stdinData)
-        s.close()
-      except CatchableError: discard
-  let outStream = p.outputStream
-  var stdout = ""
-  let deadline = if timeoutSec > 0: epochTime() + timeoutSec.float else: 0.0
-  while true:
-    var chunk = newString(4096)
-    let n = outStream.readData(addr chunk[0], chunk.len)
-    if n > 0:
-      chunk.setLen(n)
-      stdout.add(chunk)
-    elif n == 0:
-      if not p.running:
-        break
-      if timeoutSec > 0 and epochTime() > deadline:
-        p.terminate()
-        return ExecResult(
-          exitCode: -1,
-          stdout: stdout,
-          stderr: "gosti: process timed out after " & $timeoutSec & "s",
-          elapsedMs: int((epochTime() - start) * 1000))
-      sleep(50)
-  let code = p.waitForExit(timeout = -1)
-  ExecResult(
-    exitCode: code,
-    stdout: stdout,
-    stderr: "",
-    elapsedMs: int((epochTime() - start) * 1000))
+  # indefinitely. Closing stdin gives the child immediate EOF.
+  when defined(posix):
+    # Bounded also for a child that prints nothing: ``incus init``, ``config
+    # set``, ``start`` and ``delete`` are silent for as long as incusd is slow.
+    result = superviseChild(p, stdinData, timeoutSec)
+  else:
+    block:
+      let s = p.inputStream
+      if s != nil:
+        try:
+          if stdinData.len > 0:
+            s.write(stdinData)
+          s.close()
+        except CatchableError: discard
+    let outStream = p.outputStream
+    var stdout = ""
+    let deadline = if timeoutSec > 0: epochTime() + timeoutSec.float else: 0.0
+    while true:
+      var chunk = newString(4096)
+      let n = outStream.readData(addr chunk[0], chunk.len)
+      if n > 0:
+        chunk.setLen(n)
+        stdout.add(chunk)
+      elif n == 0:
+        if not p.running:
+          break
+        if timeoutSec > 0 and epochTime() > deadline:
+          p.terminate()
+          return ExecResult(
+            exitCode: -1,
+            stdout: stdout,
+            stderr: "gosti: process timed out after " & $timeoutSec & "s",
+            elapsedMs: int((epochTime() - start) * 1000))
+        sleep(50)
+    let code = p.waitForExit(timeout = -1)
+    ExecResult(
+      exitCode: code,
+      stdout: stdout,
+      stderr: "",
+      elapsedMs: int((epochTime() - start) * 1000))
 
 # ---------------------------------------------------------------------------
 # incus CLI primitives.
@@ -436,9 +444,11 @@ proc runIncus*(b: IncusBackend, sub: openArray[string],
 # create failed this way). The timeouts are now operator-tunable with
 # load-tolerant defaults, and creates of one base image can be capped host-wide.
 #
-#   GOSTI_INCUS_INIT_TIMEOUT_SEC    `incus init|launch`        (default 600)
-#   GOSTI_INCUS_CONFIG_TIMEOUT_SEC  each pre-start `config set` (default 120)
+#   GOSTI_INCUS_INIT_TIMEOUT_SEC    `incus init|launch`        (default 900)
+#   GOSTI_INCUS_CONFIG_TIMEOUT_SEC  each pre-start `config set` (default 600)
 #   GOSTI_INCUS_START_TIMEOUT_SEC   `incus start`               (default 300)
+#   GOSTI_INCUS_KILLED_CREATE_WAIT_SEC  how long a create killed at its limit
+#                                 keeps its slot while incusd finishes (240)
 #   GOSTI_INCUS_CREATE_CONCURRENCY  max concurrent creates per base image on this
 #                                 host (default 0 = unlimited); excess creates
 #                                 wait for a slot rather than adding incusd load.
@@ -447,9 +457,42 @@ proc runIncus*(b: IncusBackend, sub: openArray[string],
 #                                 worker sharing a limit must see the same dir;
 #                                 serve's workers inherit its environment.
 const
-  DefaultIncusInitTimeoutSec* = 600
-  DefaultIncusConfigTimeoutSec* = 120
+  # Until 2026-12-28 no limit in this file held for a silent child, so calls
+  # that ran past theirs usually succeeded late. The values below are chosen
+  # to keep those working, from incusd operation ages sampled every ~5 min on
+  # high-mem-server from 2026-11-22 to 12-25 at load 100-350. An age can
+  # read up to 59 s high (incus gives minutes), and says nothing about how much
+  # longer the operation went on.
+  DefaultIncusInitTimeoutSec* = 900
+    ## Oldest running create 496 s (n=275), and one init on 2026-12-06 ran
+    ## past 600 s. GARM gives up on the whole create at 1200 s.
+  DefaultIncusConfigTimeoutSec* = 600
+    ## Oldest running instance update 200-260 s (n=509, p99 about 105 s).
   DefaultIncusStartTimeoutSec* = 300
+    ## Oldest running start 76 s (n=93).
+  IncusCreateSlotWaitMaxSec* = 600
+    ## Longest wait for a create slot, however long an init may take. Raising
+    ## the init limit must not also lengthen the queue: GARM gives up on slot
+    ## wait and init together at 1200 s.
+  DefaultIncusKilledCreateWaitSec* = 240
+    ## How long a create whose client was killed at its limit keeps its slot,
+    ## waiting for incusd to finish the operation, which nothing can cancel.
+  IncusStopTimeoutSec* = 180
+    ## Oldest running stop 80-140 s (n=90).
+  IncusQueryTimeoutSec* = 120
+    ## ``list``, ``info``, ``config get`` and the like. Bounded only from
+    ## above: one sampler run (two lists, a 5 s pause, journals, ssh) took
+    ## 16 s median, 34 s p99, and more than 72 s in 5 of 2271.
+  IncusGuestSetupTimeoutSec* = 120
+    ## One-shot ``incus exec`` of a short setup command. No exec operation
+    ## older than 51 s was seen (n=346), client overhead not included.
+  IncusExecProbeTimeoutSec* = 60
+    ## One attempt of a readiness probe. Its loop has the real budget; a limit
+    ## near one CLI round trip on a loaded host (15 s and more) could fail
+    ## every attempt of a guest that is ready.
+  IncusBulkTimeoutSec* = 3600
+    ## Image publish/export/import and file push/pull. Not measured, except one
+    ## ``incus publish`` of a runner image that was still packing after 8 min.
 
 proc envSeconds(name: string, default: int): int =
   ## A positive integer from the environment, else ``default``.
@@ -465,6 +508,11 @@ proc incusInitTimeoutSec*(): int =
   envSeconds("GOSTI_INCUS_INIT_TIMEOUT_SEC", DefaultIncusInitTimeoutSec)
 proc incusConfigTimeoutSec*(): int =
   envSeconds("GOSTI_INCUS_CONFIG_TIMEOUT_SEC", DefaultIncusConfigTimeoutSec)
+proc incusCreateSlotWaitSec*(): int =
+  min(incusInitTimeoutSec(), IncusCreateSlotWaitMaxSec)
+proc incusKilledCreateWaitSec*(): int =
+  envSeconds("GOSTI_INCUS_KILLED_CREATE_WAIT_SEC",
+             DefaultIncusKilledCreateWaitSec)
 proc incusStartTimeoutSec*(): int =
   envSeconds("GOSTI_INCUS_START_TIMEOUT_SEC", DefaultIncusStartTimeoutSec)
 proc incusCreateConcurrency*(): int =
@@ -585,9 +633,20 @@ else:
                           failOpen = true): cint = -1
   proc releaseCreateSlot*(fd: cint) = discard
 
-proc containerExists*(b: IncusBackend, name: string): bool =
-  ## ``incus info <name>`` exits 0 iff the container is defined.
-  let r = b.runIncus(@["info", name], timeoutSec = 30)
+proc requireAnswer(b: IncusBackend, r: ExecResult, what: string) =
+  ## A query ended at its time limit is "I do not know". Read as "absent" it
+  ## would, for example, let a create go ahead, fail on the taken name, and
+  ## delete the live container in its cleanup.
+  if r.exitCode == -1:
+    raise newGostiError($b.id, lpExec,
+      "incus did not answer (" & what & "): " & r.stderr)
+
+proc containerExists*(b: IncusBackend, name: string;
+                      timeoutSec = IncusQueryTimeoutSec): bool =
+  ## ``incus info <name>`` exits 0 iff the container is defined. Raises when
+  ## incus does not answer in time.
+  let r = b.runIncus(@["info", name], timeoutSec = timeoutSec)
+  b.requireAnswer(r, "info " & name)
   r.exitCode == 0
 
 proc listContainerNames*(b: IncusBackend): seq[string] =
@@ -596,7 +655,7 @@ proc listContainerNames*(b: IncusBackend): seq[string] =
   ## residual per-job container survives teardown. Returns an empty seq on
   ## error. NOTE: this lists ALL containers on the host — callers assert
   ## only on their OWN job names, never on unrelated production containers.
-  let r = b.runIncus(@["list", "--format", "csv", "-c", "n"], timeoutSec = 30)
+  let r = b.runIncus(@["list", "--format", "csv", "-c", "n"], timeoutSec = IncusQueryTimeoutSec)
   if r.exitCode != 0:
     return @[]
   for line in r.stdout.splitLines():
@@ -608,17 +667,23 @@ proc containerState*(b: IncusBackend, name: string): string =
   ## ``incus list <name> --format csv -c s`` — the RUNNING/STOPPED status
   ## string, or "" when the container doesn't exist.
   let r = b.runIncus(@["list", name, "--format", "csv", "-c", "s"],
-                     timeoutSec = 30)
+                     timeoutSec = IncusQueryTimeoutSec)
+  b.requireAnswer(r, "list " & name)
   if r.exitCode != 0:
     return ""
   result = r.stdout.strip()
+
+proc containerStateIfKnown(b: IncusBackend, name: string): string =
+  ## ``containerState``, or "UNKNOWN" when incus did not answer.
+  try: b.containerState(name)
+  except GostiError: "UNKNOWN"
 
 proc storageVolumeExists*(b: IncusBackend, name: string): bool =
   ## Whether a ``container/<name>`` storage volume still exists on the
   ## backend's pool. After ``incus delete --force`` the per-container
   ## volume must be gone — the ephemeral gate's no-residue assertion.
   let r = b.runIncus(@["storage", "volume", "list", b.storagePool,
-                       "--format", "csv"], timeoutSec = 30)
+                       "--format", "csv"], timeoutSec = IncusQueryTimeoutSec)
   if r.exitCode != 0:
     return false
   for line in r.stdout.splitLines():
@@ -667,7 +732,7 @@ proc tryListContainers*(b: IncusBackend): InventoryResult =
   ## is reported as such rather than as an empty host.
   var r: ExecResult
   try:
-    r = b.runIncus(@["list", "--format", "csv", "-c", "ns"], timeoutSec = 60)
+    r = b.runIncus(@["list", "--format", "csv", "-c", "ns"], timeoutSec = IncusQueryTimeoutSec)
   except CatchableError as err:
     return inventoryFailure("could not run incus: " & err.msg)
   if r.exitCode != 0:
@@ -737,7 +802,7 @@ proc tryListInstanceImages*(b: IncusBackend):
   var r: ExecResult
   try:
     r = b.runIncus(@["list", "--all-projects", "--format", "json"],
-                   timeoutSec = 60)
+                   timeoutSec = IncusQueryTimeoutSec)
   except CatchableError as err:
     return (false, @[], "could not run " & b.incusCmd.join(" ") & ": " &
       err.msg)
@@ -924,26 +989,30 @@ const CreateOperationBusyNeedle* = "busy running a \"create\" operation"
   ## operation can't be cancelled" and the operation runs to SUCCESS. So the
   ## only reliable way to a deletable instance is to wait the operation out.
 
-proc createOperationIds(b: IncusBackend, name: string): seq[string] =
+proc createOperationIds(b: IncusBackend, name: string):
+    tuple[known: bool, ids: seq[string]] =
   ## Ids of the running "Creating instance" operations whose resources name
-  ## ``name``. Empty when there is none, or when incus could not tell us
-  ## (the caller then falls back to the ordinary retry).
-  let l = b.runIncus(@["operation", "list", "--format", "csv"], timeoutSec = 60)
-  if l.exitCode != 0: return @[]
+  ## ``name``. ``known`` is false when incus could not tell us, and then an
+  ## empty list does not mean that there is none.
+  result.known = true
+  let l = b.runIncus(@["operation", "list", "--format", "csv"], timeoutSec = IncusQueryTimeoutSec)
+  if l.exitCode != 0: return (false, @[])
   for row in l.stdout.splitLines():
     let cols = row.split(',')
     # id,class,description,status,may_cancel,created
     if cols.len < 4 or cols[2] != "Creating instance" or
        cols[3].toUpperAscii() != "RUNNING":
       continue
-    let s = b.runIncus(@["operation", "show", cols[0]], timeoutSec = 60)
+    let s = b.runIncus(@["operation", "show", cols[0]], timeoutSec = IncusQueryTimeoutSec)
     if s.exitCode == 0:
       # exact entry: `- /1.0/instances/garm-ab` must not match garm-abc
       for ln in s.stdout.splitLines():
         let e = ln.strip().strip(chars = {'-', ' '})
         if e.split('?')[0] == "/1.0/instances/" & name:
-          result.add(cols[0])
+          result.ids.add(cols[0])
           break
+    elif "not found" notin (s.stdout & s.stderr).toLowerAscii():
+      result.known = false     # not found: it ended since the list was read
 
 proc waitCreateOperationsSec(b: IncusBackend, name: string,
                              maxSec: int): bool =
@@ -954,7 +1023,7 @@ proc waitCreateOperationsSec(b: IncusBackend, name: string,
   ## ``/wait`` endpoint is used because ``incus operation`` has no ``wait``
   ## verb; a finished or purged operation answers "not found", which is also
   ## the success case.
-  let ids = b.createOperationIds(name)
+  let ids = b.createOperationIds(name).ids
   if ids.len == 0: return false
   let t0 = epochTime()
   for id in ids:
@@ -964,7 +1033,24 @@ proc waitCreateOperationsSec(b: IncusBackend, name: string,
     discard b.runIncus(@["query",
       "/1.0/operations/" & id & "/wait?timeout=" & $left],
       timeoutSec = left + 30)
-  b.createOperationIds(name).len == 0
+  let after = b.createOperationIds(name)
+  after.known and after.ids.len == 0
+
+proc createEndedWithin(b: IncusBackend, name: string, maxSec: int): bool =
+  ## Wait up to ``maxSec`` until incus SAYS that no create of ``name`` is
+  ## running. An incusd too busy to answer is asked again: that is when a
+  ## create is most likely to be still running.
+  let deadline = epochTime() + maxSec.float
+  while true:
+    let ops = b.createOperationIds(name)
+    if ops.known and ops.ids.len == 0: return true
+    let left = int(deadline - epochTime())
+    if left < 1: return false
+    if ops.ids.len > 0:
+      discard b.runIncus(@["query",
+        "/1.0/operations/" & ops.ids[0] & "/wait?timeout=" & $left],
+        timeoutSec = left + 30)
+    sleep(1000)
 
 proc destroyContainerVerified*(b: IncusBackend, name: string;
                                budgetSec = DefaultDestroyBudgetSec;
@@ -1016,8 +1102,8 @@ proc destroyContainerVerified*(b: IncusBackend, name: string;
     ## Best-effort stop-and-wait. True when the container is confirmed
     ## `STOPPED` (so a plain `delete` is correct), false when it is not — or
     ## when incus could not tell us, which must not be read as stopped.
-    let state = b.containerState(name)
-    if state.len == 0:
+    let state = b.containerStateIfKnown(name)
+    if state.len == 0 or state == "UNKNOWN":
       return false
     if state == "STOPPED":
       return true
@@ -1025,10 +1111,11 @@ proc destroyContainerVerified*(b: IncusBackend, name: string;
     # runners whose job is already over by the time teardown runs, and a
     # graceful shutdown on a loaded host is exactly the latency this defect
     # is made of.
-    discard b.runIncus(@["stop", "--force", name], timeoutSec = 60)
+    discard b.runIncus(@["stop", "--force", name], timeoutSec = IncusStopTimeoutSec)
     var waitedMs = 0
     while waitedMs < IncusStopSettleBudgetSec * 1000:
-      let s = b.containerState(name)
+      let s = b.containerStateIfKnown(name)
+      if s == "UNKNOWN": return false
       # Gone entirely is also settled — the delete below no-ops on absence.
       if s.len == 0 or s == "STOPPED":
         return true
@@ -1111,7 +1198,7 @@ proc startContainer*(b: IncusBackend, name: string) =
       "IncusBackend.startContainer: container not found: " & name)
   if state == "RUNNING":
     return
-  let r = b.runIncus(@["start", name], timeoutSec = 60)
+  let r = b.runIncus(@["start", name], timeoutSec = incusStartTimeoutSec())
   if r.exitCode != 0:
     raise newGostiError($b.id, lpStartup,
       "incus start " & name & " failed (exit " & $r.exitCode & "): " &
@@ -1125,7 +1212,7 @@ proc stopContainer*(b: IncusBackend, name: string) =
       "IncusBackend.stopContainer: container not found: " & name)
   if state == "STOPPED":
     return
-  let r = b.runIncus(@["stop", "--force", name], timeoutSec = 60)
+  let r = b.runIncus(@["stop", "--force", name], timeoutSec = IncusStopTimeoutSec)
   if r.exitCode != 0:
     raise newGostiError($b.id, lpCleanup,
       "incus stop " & name & " failed (exit " & $r.exitCode & "): " &
@@ -1149,8 +1236,10 @@ const
 
 proc containerOwnerToken*(b: IncusBackend, name: string): string =
   ## The ``user.gosti.owner`` value of a container, or "" when it has none
-  ## or does not exist.
-  let r = b.runIncus(@["config", "get", name, IncusOwnerKey], timeoutSec = 30)
+  ## or does not exist. Raises when incus does not answer in time.
+  let r = b.runIncus(@["config", "get", name, IncusOwnerKey],
+                     timeoutSec = IncusQueryTimeoutSec)
+  b.requireAnswer(r, "config get " & name)
   if r.exitCode != 0: "" else: r.stdout.strip()
 
 proc requireContainerOwner*(b: IncusBackend, vm: VmHandle) =
@@ -1168,7 +1257,8 @@ proc requireContainerOwner*(b: IncusBackend, vm: VmHandle) =
 
 proc networkExists*(b: IncusBackend, name: string): bool =
   ## ``incus network info <name>`` exits 0 iff the managed network is defined.
-  let r = b.runIncus(@["network", "info", name], timeoutSec = 30)
+  let r = b.runIncus(@["network", "info", name], timeoutSec = IncusQueryTimeoutSec)
+  b.requireAnswer(r, "network info " & name)
   r.exitCode == 0
 
 proc createNetwork*(b: IncusBackend, name, cidr: string;
@@ -1191,7 +1281,7 @@ proc createNetwork*(b: IncusBackend, name, cidr: string;
               "ipv6.address=none"]
   for k, v in config:
     sub.add(k & "=" & v)
-  result = b.runIncus(sub, timeoutSec = 60)
+  result = b.runIncus(sub, timeoutSec = IncusQueryTimeoutSec)
   if result.exitCode != 0:
     raise newGostiError($b.id, lpProvisioning,
       "incus network create " & name & " failed (exit " &
@@ -1200,7 +1290,7 @@ proc createNetwork*(b: IncusBackend, name, cidr: string;
 proc deleteNetwork*(b: IncusBackend, name: string): ExecResult =
   ## ``incus network delete <name>``. Idempotent-ish: Incus returns non-zero
   ## for a missing network, which the caller treats as already-clean.
-  b.runIncus(@["network", "delete", name], timeoutSec = 60)
+  b.runIncus(@["network", "delete", name], timeoutSec = IncusQueryTimeoutSec)
 
 proc listNetworks*(b: IncusBackend): seq[string] =
   ## ``incus network list --format csv -c n`` — every network the daemon knows
@@ -1208,7 +1298,7 @@ proc listNetworks*(b: IncusBackend): seq[string] =
   ## seq on error. NOTE: this lists ALL networks on the host — callers assert
   ## only on their OWN throwaway names, never on live bridges (incusbr0/lxdbr0).
   let r = b.runIncus(@["network", "list", "--format", "csv", "-c", "n"],
-                     timeoutSec = 30)
+                     timeoutSec = IncusQueryTimeoutSec)
   if r.exitCode != 0:
     return @[]
   for line in r.stdout.splitLines():
@@ -1220,7 +1310,8 @@ proc networkConfigGet*(b: IncusBackend, name, key: string): string =
   ## ``incus network get <name> <key>`` — a single managed-network config
   ## value (e.g. ``ipv4.address``), stripped. Empty on error / unset. Lets a
   ## caller assert the CIDR actually took effect.
-  let r = b.runIncus(@["network", "get", name, key], timeoutSec = 30)
+  let r = b.runIncus(@["network", "get", name, key], timeoutSec = IncusQueryTimeoutSec)
+  b.requireAnswer(r, "network get " & name)
   if r.exitCode != 0:
     return ""
   result = r.stdout.strip()
@@ -1264,7 +1355,7 @@ proc addDeviceToContainer*(b: IncusBackend, container, nic,
     raise newException(ValueError,
       "addDeviceToContainer: container/nic/network must be non-empty")
   let r = b.runIncus(@["config", "device", "add", container, nic, "nic",
-                       "network=" & network, "name=" & nic], timeoutSec = 60)
+                       "network=" & network, "name=" & nic], timeoutSec = incusConfigTimeoutSec())
   if r.exitCode != 0:
     raise newGostiError($b.id, lpProvisioning,
       "incus config device add " & container & " " & nic & " failed (exit " &
@@ -1274,13 +1365,14 @@ proc addDeviceToContainer*(b: IncusBackend, container, nic,
 proc removeDevice*(b: IncusBackend, container, nic: string): ExecResult =
   ## ``incus config device remove <container> <nic>``. Idempotent-ish:
   ## removing a missing device returns non-zero, treated as already-clean.
-  b.runIncus(@["config", "device", "remove", container, nic], timeoutSec = 60)
+  b.runIncus(@["config", "device", "remove", container, nic], timeoutSec = incusConfigTimeoutSec())
 
 proc listDevices*(b: IncusBackend, container: string): seq[string] =
   ## ``incus config device list <container>`` — the NIC/disk/... device names
   ## explicitly attached to the container (one per line). Returns an empty seq
   ## on error. Used to assert a declared NIC actually attached.
-  let r = b.runIncus(@["config", "device", "list", container], timeoutSec = 30)
+  let r = b.runIncus(@["config", "device", "list", container], timeoutSec = IncusQueryTimeoutSec)
+  b.requireAnswer(r, "config device list " & container)
   if r.exitCode != 0:
     return @[]
   for line in r.stdout.splitLines():
@@ -1382,7 +1474,7 @@ proc applyOperatorCapabilities(b: IncusBackend, name: string,
   if spec.nestedKvm:
     let r = b.runIncus(@["config", "device", "add", name, "kvm", "unix-char",
                          "source=/dev/kvm", "path=/dev/kvm", "mode=0666"],
-                       timeoutSec = 60)
+                       timeoutSec = incusConfigTimeoutSec())
     if r.exitCode != 0:
       raise newGostiError($b.id, lpProvisioning,
         "incus config device add kvm failed (exit " & $r.exitCode & "): " &
@@ -1393,7 +1485,7 @@ proc awaitExecReady(b: IncusBackend, name, purpose: string) =
   ## a ``GostiError`` naming ``purpose`` when the container never answers.
   let deadline = epochTime() + b.readyTimeoutSec.float
   while epochTime() < deadline:
-    let r = b.runIncus(@["exec", name, "--", "true"], timeoutSec = 15)
+    let r = b.runIncus(@["exec", name, "--", "true"], timeoutSec = IncusExecProbeTimeoutSec)
     if r.exitCode == 0:
       return
     sleep(200)
@@ -1916,12 +2008,12 @@ proc attachHostRunQuota(b: IncusBackend, name: string;
   b.awaitExecReady(name, "the RunQuota rendezvous")
   proc lookup(database, key: string): GuestIdLookup =
     let r = b.runIncus(@["exec", name, "--", "getent", database, key],
-                       timeoutSec = 60)
+                       timeoutSec = IncusGuestSetupTimeoutSec)
     if not getentMissing(r.exitCode, r.stdout):
       return parseGetentAnswer(database, key, r.exitCode, r.stdout)
     # A minimal guest with no getent: the account files hold the answer.
     let f = b.runIncus(@["exec", name, "--", "cat", accountFile(database)],
-                       timeoutSec = 60)
+                       timeoutSec = IncusGuestSetupTimeoutSec)
     parseAccountFile(database, key, f.exitCode, f.stdout)
   let (layout, layoutProblem) = runquotaGuestLayout(
     lookup("group", IncusRunQuotaGuestGroup),
@@ -1930,7 +2022,7 @@ proc attachHostRunQuota(b: IncusBackend, name: string;
     raise newGostiError($b.id, lpStartup,
       "cannot lay out the RunQuota rendezvous in " & name & ": " &
       layoutProblem)
-  let dir = b.runIncus(runquotaGuestDirArgs(name, layout), timeoutSec = 60)
+  let dir = b.runIncus(runquotaGuestDirArgs(name, layout), timeoutSec = IncusGuestSetupTimeoutSec)
   if dir.exitCode != 0:
     raise newGostiError($b.id, lpStartup,
       "creating " & IncusRunQuotaGuestDir & " in " & name & " failed (exit " &
@@ -1953,13 +2045,13 @@ proc attachHostRunQuota(b: IncusBackend, name: string;
       " -> " & IncusRunQuotaGuestSocket & ") failed (exit " &
       $add.exitCode & "): " & add.stdout)
   let probe = b.runIncus(@["exec", name, "--", "test", "-S",
-                           IncusRunQuotaGuestSocket], timeoutSec = 60)
+                           IncusRunQuotaGuestSocket], timeoutSec = IncusGuestSetupTimeoutSec)
   if probe.exitCode != 0:
     raise newGostiError($b.id, lpStartup,
       "the RunQuota rendezvous " & IncusRunQuotaGuestSocket & " is not a " &
       "socket in " & name & " after the proxy device was added (exit " &
       $probe.exitCode & ")")
-  let st = b.runIncus(runquotaRendezvousStatArgs(name), timeoutSec = 60)
+  let st = b.runIncus(runquotaRendezvousStatArgs(name), timeoutSec = IncusGuestSetupTimeoutSec)
   let mismatch = runquotaRendezvousProblem(layout, st.exitCode, st.stdout)
   if mismatch.len > 0:
     raise newGostiError($b.id, lpStartup,
@@ -1998,14 +2090,14 @@ proc installSharedNixClient(b: IncusBackend, name, nixBinDir: string) =
   var argv = @["exec", name, "--", "sh", "-c", IncusSharedNixClientScript,
                "gosti-shared-nix-client", nixBinDir, IncusSharedNixClientDir]
   for tool in IncusSharedNixClientTools: argv.add(tool)
-  let r = b.runIncus(argv, timeoutSec = 60)
+  let r = b.runIncus(argv, timeoutSec = IncusGuestSetupTimeoutSec)
   if r.exitCode != 0:
     raise newGostiError($b.id, lpStartup,
       "shared Nix client setup on " & name & " failed (exit " &
       $r.exitCode & "): " & r.stdout)
   let probe = b.runIncus(@["exec", name, "--",
                            IncusSharedNixClientDir / "nix", "--version"],
-                         timeoutSec = 60)
+                         timeoutSec = IncusGuestSetupTimeoutSec)
   if probe.exitCode != 0:
     raise newGostiError($b.id, lpStartup,
       "the shared Nix client in " & name & " does not run (exit " &
@@ -2021,7 +2113,7 @@ proc convergeNestedKvmAccess(b: IncusBackend, name: string) =
   b.awaitExecReady(name, "nested KVM setup")
 
   let chmodRes = b.runIncus(@["exec", name, "--", "chmod", "0666", "/dev/kvm"],
-                            timeoutSec = 30)
+                            timeoutSec = IncusGuestSetupTimeoutSec)
   if chmodRes.exitCode != 0:
     raise newGostiError($b.id, lpStartup,
       "nested KVM access setup on " & name & " failed (exit " &
@@ -2031,12 +2123,12 @@ proc convergeNestedKvmAccess(b: IncusBackend, name: string) =
   # user selected by the runner image and proves access for its unprivileged
   # process as well.
   let accessRes = b.runIncus(@["exec", name, "--", "stat", "-c", "%a",
-                              "/dev/kvm"], timeoutSec = 30)
+                              "/dev/kvm"], timeoutSec = IncusGuestSetupTimeoutSec)
   if accessRes.exitCode != 0 or accessRes.stdout.strip() != "666":
     raise newGostiError($b.id, lpStartup,
       "nested KVM device in " & name & " does not have mode 0666")
   let openRes = b.runIncus(@["exec", name, "--", "sh", "-c",
-                            "exec 3<>/dev/kvm"], timeoutSec = 30)
+                            "exec 3<>/dev/kvm"], timeoutSec = IncusGuestSetupTimeoutSec)
   if openRes.exitCode != 0:
     raise newGostiError($b.id, lpStartup,
       "nested KVM device in " & name & " cannot be opened read/write (exit " &
@@ -2108,7 +2200,7 @@ proc vmProcessAndCid*(b: IncusBackend, name: string): tuple[pid: int, cid: uint3
   ## A running Incus VM's host process (the QEMU that runs it) and its
   ## vsock CID (``volatile.vsock_id``, assigned at start).
   let state = b.runIncus(@["query", "/1.0/instances/" & name & "/state"],
-                         timeoutSec = 30)
+                         timeoutSec = IncusQueryTimeoutSec)
   if state.exitCode != 0:
     raise newGostiError($b.id, lpStartup,
       "incus query " & name & " state failed (exit " & $state.exitCode &
@@ -2119,7 +2211,7 @@ proc vmProcessAndCid*(b: IncusBackend, name: string): tuple[pid: int, cid: uint3
     raise newGostiError($b.id, lpStartup,
       "incus query " & name & " state: no pid: " & e.msg)
   let cid = b.runIncus(@["config", "get", name, "volatile.vsock_id"],
-                       timeoutSec = 30)
+                       timeoutSec = IncusQueryTimeoutSec)
   if cid.exitCode == 0 and cid.stdout.strip().len > 0:
     try:
       result.cid = uint32(parseUInt(cid.stdout.strip()))
@@ -2241,17 +2333,17 @@ proc provisionEphemeralClone*(b: IncusBackend,
     launchArgs.add("--profile")
     launchArgs.add(p)
   # Throttle concurrent creates of this base image host-wide (opt-in), so a
-  # burst of retries cannot multiply incusd operations. The wait is bounded by
-  # the init timeout; past it the create is REFUSED (GARM retries it later).
+  # burst of retries cannot multiply incusd operations. The wait is bounded
+  # (incusCreateSlotWaitSec); past it the create is REFUSED (GARM retries it later).
   # It used to proceed unthrottled, which on a loaded host stacked up
   # incusd create operations that cannot be cancelled (F14.2, TF2b).
   let createSlot = acquireCreateSlot(base, incusCreateConcurrency(),
-                                     incusInitTimeoutSec(), failOpen = false)
+                                     incusCreateSlotWaitSec(), failOpen = false)
   if createSlot == CreateSlotBusy:
     raise newGostiError($b.id, lpProvisioning,
       "create queue full: " & $incusCreateConcurrency() &
       " create(s) of " & base & " already in flight after waiting " &
-      $incusInitTimeoutSec() & "s; not starting " & spec.name &
+      $incusCreateSlotWaitSec() & "s; not starting " & spec.name &
       " (retry later)")
   defer: releaseCreateSlot(createSlot)
   var holder: RunQuotaVmHolder
@@ -2259,6 +2351,14 @@ proc provisionEphemeralClone*(b: IncusBackend,
   let launchRes = b.runIncus(launchArgs, timeoutSec = incusInitTimeoutSec())
   if launchRes.exitCode != 0:
     # Best-effort teardown of any half-built container.
+    if launchRes.exitCode == -1:
+      # Only the client is gone; incusd is still creating. Keep the slot while
+      # it does, or slow creates would stack up beyond the limit. The wait is
+      # bounded: a create that hangs for good must not close the lane, so
+      # from here on it is one more operation than the limit allows.
+      if not b.createEndedWithin(spec.name, incusKilledCreateWaitSec()):
+        stderr.writeLine("[gosti] incusd is still creating " & spec.name &
+          ", or does not answer; its create slot is released all the same")
     discard b.deleteContainer(spec.name)
     raise newGostiError($b.id, lpProvisioning,
       "incus " & launchArgs[0] & " " & base & " " & spec.name &
@@ -2374,7 +2474,7 @@ proc injectAndRunBootstrap*(b: IncusBackend, vm: VmHandle, payload: string,
       @["sh", "-c",
         "umask 077 && cat > '" & guestPath & "' && chmod 0700 '" &
         guestPath & "'"],
-      stdin = payload, timeoutSec = 60)
+      stdin = payload, timeoutSec = IncusGuestSetupTimeoutSec)
     if deliver.exitCode != 0:
       # The payload travelled on stdin; keep the message generic regardless so
       # nothing derived from the payload/token can leak into an error string.
@@ -2398,7 +2498,7 @@ proc injectAndRunBootstrap*(b: IncusBackend, vm: VmHandle, payload: string,
           @["sh", "-c",
             "ip route 2>/dev/null | grep -q '^default' && " &
             "getent hosts github.com >/dev/null 2>&1"],
-          timeoutSec = 15)
+          timeoutSec = IncusExecProbeTimeoutSec)
         lastRc = probe.exitCode
         if lastRc == 0:
           break awaitNet
@@ -2411,7 +2511,7 @@ proc injectAndRunBootstrap*(b: IncusBackend, vm: VmHandle, payload: string,
     let launch = b.execInGuest(vm, initTable[string, string](),
       @["setsid", "--fork", "bash", "-lc",
         "'" & guestPath & "' > '" & logPath & "' 2>&1 </dev/null"],
-      timeoutSec = 60)
+      timeoutSec = IncusGuestSetupTimeoutSec)
     if launch.exitCode != 0:
       raise newGostiError($b.id, lpProvisioning,
         "injectAndRunBootstrap: launching bootstrap in '" & vm.name &
@@ -2428,7 +2528,7 @@ method probeAvailability*(b: IncusBackend): bool =
   ## vector. Never raises (the auto-selector treats a raise as "no").
   when defined(linux):
     try:
-      let r = b.runIncus(@["info"], timeoutSec = 30)
+      let r = b.runIncus(@["info"], timeoutSec = IncusQueryTimeoutSec)
       return r.exitCode == 0
     except CatchableError:
       return false
@@ -2527,7 +2627,7 @@ method provisionBaseline*(b: IncusBackend, spec: BaselineSpec) =
       # alias-less image, so resolve it the way incus does (exact alias
       # first, else a UNIQUE fingerprint prefix) from the JSON listing.
       let r = b.runIncus(@["image", "list", alias, "--format", "json"],
-                         timeoutSec = 30)
+                         timeoutSec = IncusQueryTimeoutSec)
       if r.exitCode != 0: raise notFound()
       var images: seq[ImageInfo]
       try:
@@ -2545,7 +2645,7 @@ method provisionBaseline*(b: IncusBackend, spec: BaselineSpec) =
     else:
       # Alias (or remote:alias): the original presence check, unchanged.
       let r = b.runIncus(@["image", "list", alias, "--format", "csv", "-c", "l"],
-                         timeoutSec = 30)
+                         timeoutSec = IncusQueryTimeoutSec)
       if r.exitCode != 0 or r.stdout.strip().len == 0:
         raise notFound()
   else:
@@ -2575,8 +2675,8 @@ method startAndAwaitReady*(b: IncusBackend, vm: VmHandle,
           "incus start " & vm.name & " failed (exit " & $st.exitCode &
           "): " & st.stdout)
     while epochTime() < deadline:
-      if b.containerState(vm.name) == "RUNNING":
-        let r = b.runIncus(@["exec", vm.name, "--", "true"], timeoutSec = 15)
+      if b.containerStateIfKnown(vm.name) == "RUNNING":
+        let r = b.runIncus(@["exec", vm.name, "--", "true"], timeoutSec = IncusExecProbeTimeoutSec)
         if r.exitCode == 0:
           return
       sleep(200)
@@ -2630,7 +2730,7 @@ method copyToGuest*(b: IncusBackend, vm: VmHandle,
       sub.add("-r")
     sub.add(hostPath)
     sub.add(vm.name & guestPath)
-    let r = b.runIncus(sub, timeoutSec = 300)
+    let r = b.runIncus(sub, timeoutSec = IncusBulkTimeoutSec)
     if r.exitCode != 0:
       raise newGostiError($b.id, lpCopy,
         "incus file push failed (exit " & $r.exitCode & "): " & r.stdout)
@@ -2645,7 +2745,7 @@ method copyFromGuest*(b: IncusBackend, vm: VmHandle,
     b.requireContainerOwner(vm)
     createDir(parentDir(hostPath))
     var sub = @["file", "pull", "-r", vm.name & guestPath, hostPath]
-    let r = b.runIncus(sub, timeoutSec = 300)
+    let r = b.runIncus(sub, timeoutSec = IncusBulkTimeoutSec)
     if r.exitCode != 0:
       raise newGostiError($b.id, lpCopy,
         "incus file pull failed (exit " & $r.exitCode & "): " & r.stdout)
@@ -2688,7 +2788,7 @@ method stopAndCleanup*(b: IncusBackend, vm: VmHandle, deleteVm: bool = true) =
       if deleteVm:
         discard b.deleteContainer(vm.name)
       else:
-        discard b.runIncus(@["stop", "--force", vm.name], timeoutSec = 60)
+        discard b.runIncus(@["stop", "--force", vm.name], timeoutSec = IncusStopTimeoutSec)
     except CatchableError:
       discard
     # A VM registered with the host RunQuota daemon: its holder releases the
@@ -2713,7 +2813,7 @@ method snapshot*(b: IncusBackend, vmName: string,
     # no longer accepted and errors "unknown command", so we spell out the
     # ``create`` subcommand explicitly.
     let r = b.runIncus(@["snapshot", "create", vmName, snapshotName],
-                       timeoutSec = 60)
+                       timeoutSec = IncusDeleteTimeoutSec)
     if r.exitCode != 0:
       raise newGostiError($b.id, lpProvisioning,
         "incus snapshot create " & vmName & " " & snapshotName &
@@ -2735,7 +2835,7 @@ method restoreSnapshot*(b: IncusBackend, vmName, snapshotName: string) =
     # ``incus snapshot restore <name> <snap>`` — the bare top-level
     # ``incus restore`` form is no longer accepted on incus 6.0.x.
     let r = b.runIncus(@["snapshot", "restore", vmName, snapshotName],
-                       timeoutSec = 60)
+                       timeoutSec = IncusDeleteTimeoutSec)
     if r.exitCode != 0:
       raise newGostiError($b.id, lpRevert,
         "incus snapshot restore " & vmName & " " & snapshotName &
@@ -2747,7 +2847,8 @@ method restoreSnapshot*(b: IncusBackend, vmName, snapshotName: string) =
 method listSnapshots*(b: IncusBackend, vmName: string): seq[string] =
   when defined(linux):
     let r = b.runIncus(@["snapshot", "list", vmName, "--format", "csv"],
-                       timeoutSec = 30)
+                       timeoutSec = IncusQueryTimeoutSec)
+    b.requireAnswer(r, "snapshot list " & vmName)
     if r.exitCode != 0:
       return @[]
     for line in r.stdout.splitLines():
@@ -2761,8 +2862,9 @@ method listSnapshots*(b: IncusBackend, vmName: string): seq[string] =
 method removeSnapshot*(b: IncusBackend, vmName, snapshotName: string) =
   ## Idempotent: removing a missing snapshot is a no-op, not an error.
   when defined(linux):
-    discard b.runIncus(@["delete", vmName & "/" & snapshotName],
-                       timeoutSec = 60)
+    let r = b.runIncus(@["delete", vmName & "/" & snapshotName],
+                       timeoutSec = IncusDeleteTimeoutSec)
+    b.requireAnswer(r, "delete " & vmName & "/" & snapshotName)
   else:
     discard
 
@@ -2796,7 +2898,7 @@ proc publishAsImage*(b: IncusBackend, source: string, alias: string): string =
     if alias.len == 0:
       raise newException(ValueError, "publishAsImage: empty alias")
     let r = b.runIncus(@["publish", source, "--alias", alias, "--reuse"],
-                       timeoutSec = 600)
+                       timeoutSec = IncusBulkTimeoutSec)
     if r.exitCode != 0:
       raise newGostiError($b.id, lpProvisioning,
         "incus publish " & source & " --alias " & alias &
@@ -2838,17 +2940,17 @@ method exportBaseline*(b: IncusBackend, vmName, destDir: string;
     # Export the published image to a deterministic file prefix.
     let filePrefix = "incus-baseline-" & vmName & "-" & baselineName
     let exportRes = b.runIncus(@["image", "export", alias,
-                                 destDir / filePrefix], timeoutSec = 600)
+                                 destDir / filePrefix], timeoutSec = IncusBulkTimeoutSec)
     if exportRes.exitCode != 0:
       # Best-effort cleanup of the transient alias before surfacing.
-      discard b.runIncus(@["image", "delete", alias], timeoutSec = 60)
+      discard b.runIncus(@["image", "delete", alias], timeoutSec = IncusDeleteTimeoutSec)
       raise newGostiError($b.id, lpProvisioning,
         "incus image export " & alias & " failed (exit " &
         $exportRes.exitCode & "): " & exportRes.stdout)
     # incus 6.0.x writes a single ``<prefix>.tar.gz`` for a container image.
     let tarball = filePrefix & ".tar.gz"
     if not fileExists(destDir / tarball):
-      discard b.runIncus(@["image", "delete", alias], timeoutSec = 60)
+      discard b.runIncus(@["image", "delete", alias], timeoutSec = IncusDeleteTimeoutSec)
       raise newGostiError($b.id, lpProvisioning,
         "exportBaseline: expected tarball '" & tarball & "' not produced " &
         "in " & destDir & " (export output: " & exportRes.stdout & ")")
@@ -2859,7 +2961,7 @@ method exportBaseline*(b: IncusBackend, vmName, destDir: string;
               "tarball=" & tarball & "\n")
     # The bundle on disk is the artifact; the local publish alias is
     # transient — drop it so a fresh consumer genuinely re-imports.
-    discard b.runIncus(@["image", "delete", alias], timeoutSec = 60)
+    discard b.runIncus(@["image", "delete", alias], timeoutSec = IncusDeleteTimeoutSec)
   else:
     raise newException(BackendUnavailableError,
       "IncusBackend.exportBaseline requires a Linux host")
@@ -2891,7 +2993,7 @@ method importBaseline*(b: IncusBackend, srcDir: string): seq[string] =
       raise newGostiError($b.id, lpProvisioning,
         "importBaseline: bundle tarball not found at " & tarPath)
     let r = b.runIncus(@["image", "import", tarPath, "--alias", alias],
-                       timeoutSec = 600)
+                       timeoutSec = IncusBulkTimeoutSec)
     if r.exitCode != 0:
       raise newGostiError($b.id, lpProvisioning,
         "incus image import " & tarPath & " --alias " & alias &
@@ -2931,7 +3033,7 @@ proc incusPresenceFrom*(exitCode: int, csvNameState, name: string): InstancePres
 
 method instancePresence*(b: IncusBackend, vm: VmHandle): InstancePresence =
   let r = b.runIncus(@["list", vm.name, "--format", "csv", "-c", "ns"],
-                     timeoutSec = 30)
+                     timeoutSec = IncusQueryTimeoutSec)
   incusPresenceFrom(r.exitCode, r.stdout, vm.name)
 
 # ---------------------------------------------------------------------------
@@ -3060,13 +3162,13 @@ method listImages*(b: IncusBackend): seq[ImageInfo] =
                       ") is not installed")
   var r: ExecResult
   try:
-    r = b.runIncus(@["image", "list", "--format", "json"], timeoutSec = 60)
+    r = b.runIncus(@["image", "list", "--format", "json"], timeoutSec = IncusQueryTimeoutSec)
   except CatchableError as err:
     raise unavailable("could not run " & b.incusCmd.join(" ") & ": " & err.msg)
   if r.exitCode != 0:
     var reachable = false
     try:
-      reachable = b.runIncus(@["info"], timeoutSec = 30).exitCode == 0
+      reachable = b.runIncus(@["info"], timeoutSec = IncusQueryTimeoutSec).exitCode == 0
     except CatchableError:
       reachable = false
     let msg = b.incusCmd.join(" ") & " image list exited " & $r.exitCode &
