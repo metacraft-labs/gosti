@@ -545,6 +545,12 @@ method keepsInstanceOnStop*(b: VmBackend): bool {.base.} =
   ## stop still removes the instance.
   false
 
+method deleteRemovesInstance*(b: VmBackend): bool {.base.} =
+  ## Whether ``stopAndCleanup(deleteVm = true)`` always removes the instance,
+  ## so that one still present afterwards means a failed delete. False by
+  ## default: hyperv and libvirt keep a baseline VM on purpose.
+  false
+
 method listImages*(b: VmBackend): seq[ImageInfo] {.base.} =
   ## Every image this backend can create instances from (``crud
   ## list_images``). RAISES ``BackendUnavailableError`` when the backend has

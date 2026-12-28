@@ -86,7 +86,7 @@ case "$cmd" in
       *) cat "$state/c/$name/.state" ;;
     esac
     exit 0 ;;
-  delete) [ "$1" = "--force" ] && shift; rm -rf "$state/c/$1"; exit 0 ;;
+  delete) [ -e "$state/refuse-delete" ] && exit 1; [ "$1" = "--force" ] && shift; rm -rf "$state/c/$1"; exit 0 ;;
   exec) exit 0 ;;
 esac
 exit 0
@@ -128,6 +128,19 @@ proc indexOf(lines: seq[string], prefix: string): int =
   for i, l in lines:
     if l.startsWith(prefix): return i
   -1
+
+type BaselineKeepingBackend = ref object of VmBackend
+  ## Like hyperv and libvirt with a baseline VM: delete only stops it.
+
+method provisionBaseline(b: BaselineKeepingBackend, spec: BaselineSpec) = discard
+method revertToBaseline(b: BaselineKeepingBackend, baselineName: string): VmHandle =
+  VmHandle(backend: b, name: baselineName)
+method startAndAwaitReady(b: BaselineKeepingBackend, vm: VmHandle,
+                          timeoutSec: int = 120) = discard
+method stopAndCleanup(b: BaselineKeepingBackend, vm: VmHandle,
+                      deleteVm: bool = true) = discard
+method instancePresence(b: BaselineKeepingBackend, vm: VmHandle): InstancePresence =
+  ipStopped
 
 proc params(name = ""): CrudParams =
   CrudParams(name: name, guestOs: goLinux, guestArch: gaX86_64,
@@ -372,6 +385,32 @@ suite "incus crud create: argv through the façade (fake incus)":
       check runCrud(session(exe, store), "get_vm", params("vm5")).exitCode == 3
     else:
       skip()
+
+  test "delete_vm keeps the record of a container it could not delete":
+    when defined(linux):
+      let (dir, exe) = fakeIncus()
+      let store = createTempDir("gosti-crud-store-", "")
+      defer:
+        removeDir(dir)
+        removeDir(store)
+      check runCrud(session(exe, store), "create_vm", params("vm6")).exitCode == 0
+      writeFile(dir / "refuse-delete", "")
+      check runCrud(session(exe, store), "delete_vm", params("vm6")).exitCode == 5
+      check dirExists(dir / "c" / "vm6")
+      check runCrud(session(exe, store), "get_vm", params("vm6")).exitCode == 0
+      removeFile(dir / "refuse-delete")
+      check runCrud(session(exe, store), "delete_vm", params("vm6")).exitCode == 0
+      check runCrud(session(exe, store), "get_vm", params("vm6")).exitCode == 3
+    else:
+      skip()
+
+  test "delete_vm succeeds on a backend that keeps its baseline VM":
+    let b = BaselineKeepingBackend(id: biNoop)
+    let s = newCrudSession(b)
+    check runCrud(s, "create_vm", params("vm7")).exitCode == 0
+    check b.instancePresence(VmHandle(name: "vm7")) == ipStopped
+    check runCrud(s, "delete_vm", params("vm7")).exitCode == 0
+    check runCrud(s, "get_vm", params("vm7")).exitCode == 3
 
   test "the CLI guard lets --user-data / --mount through for incus":
     let b: VmBackend = newIncusBackend()
