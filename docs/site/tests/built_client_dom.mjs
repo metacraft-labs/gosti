@@ -25,6 +25,7 @@ if (!siteDir) {
   process.exit(2);
 }
 
+const BROWSER_TIMEOUT_MS = 15_000;
 const failures = [];
 
 function fail(message) {
@@ -32,17 +33,58 @@ function fail(message) {
   console.error("FAIL: " + message);
 }
 
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(label + " timed out after " + ms + "ms"));
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function isExecutable(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function findOnPath(name) {
+  const pathEnv = process.env.PATH || "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, name);
+    if (isExecutable(candidate)) return candidate;
+  }
+  return "";
+}
+
 function chromePath() {
-  const candidates = [
-    process.env.CHROME_PATH,
+  const fromEnv = process.env.CHROME_PATH;
+  if (fromEnv && isExecutable(fromEnv)) return fromEnv;
+
+  for (const name of ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"]) {
+    const found = findOnPath(name);
+    if (found) return found;
+  }
+
+  const usual = [
     "/usr/bin/google-chrome",
     "/usr/bin/google-chrome-stable",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
     "/usr/local/bin/google-chrome",
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
+    "/usr/local/bin/chromium",
+    "/snap/bin/chromium",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+  ];
+  for (const candidate of usual) {
+    if (isExecutable(candidate)) return candidate;
   }
   return "";
 }
@@ -82,6 +124,49 @@ function serveSite(root) {
   });
 }
 
+function preparePage(page) {
+  page.setDefaultTimeout(BROWSER_TIMEOUT_MS);
+  page.setDefaultNavigationTimeout(BROWSER_TIMEOUT_MS);
+}
+
+async function realClick(page, selector) {
+  const handle = await withTimeout(page.$(selector), BROWSER_TIMEOUT_MS, "query " + selector);
+  if (!handle) throw new Error("missing " + selector);
+  const box = await withTimeout(handle.boundingBox(), BROWSER_TIMEOUT_MS, "box " + selector);
+  if (!box || box.width <= 0 || box.height <= 0) {
+    throw new Error(selector + " has no visible box");
+  }
+  const viewport = page.viewport() || { width: 1280, height: 800 };
+  const left = Math.max(box.x, 0);
+  const top = Math.max(box.y, 0);
+  const right = Math.min(box.x + box.width, viewport.width);
+  const bottom = Math.min(box.y + box.height, viewport.height);
+  if (right <= left || bottom <= top) {
+    throw new Error(selector + " is outside the viewport");
+  }
+  const x = (left + right) / 2;
+  const y = (top + bottom) / 2;
+  const hits = await withTimeout(page.evaluate((sel, px, py) => {
+    const el = document.querySelector(sel);
+    const topEl = document.elementFromPoint(px, py);
+    return !!(el && topEl && (topEl === el || el.contains(topEl)));
+  }, selector, x, y), BROWSER_TIMEOUT_MS, "hit-test " + selector);
+  if (!hits) {
+    throw new Error(selector + " is covered at the click point");
+  }
+  await withTimeout(page.mouse.click(x, y), BROWSER_TIMEOUT_MS, "click " + selector);
+}
+
+function selectedSearchHref() {
+  const selected = document.querySelector(
+    ".docs-search-result-active .docs-search-result-link, li[aria-selected='true'] .docs-search-result-link");
+  return selected ? (selected.getAttribute("href") || "") : "";
+}
+
+function pathOf(url, base) {
+  return new URL(url, base).pathname;
+}
+
 const executablePath = chromePath();
 if (!executablePath) {
   console.error("FAIL: no Chrome/Chromium binary found for the built-client test");
@@ -97,105 +182,136 @@ const gettingStarted = origin + "/gosti/getting_started/getting-started/";
 const browser = await puppeteer.launch({
   executablePath,
   headless: true,
+  protocolTimeout: BROWSER_TIMEOUT_MS * 2,
   args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
 });
 
 try {
   const context = browser.defaultBrowserContext();
-  await context.overridePermissions(origin, ["clipboard-read", "clipboard-write"]);
+  await withTimeout(
+    context.overridePermissions(origin, ["clipboard-read", "clipboard-write"]),
+    BROWSER_TIMEOUT_MS, "clipboard permissions");
 
   // --- search: result link and Enter both stay under /gosti/ --------------
   {
-    const page = await browser.newPage();
+    const page = await withTimeout(browser.newPage(), BROWSER_TIMEOUT_MS, "new search page");
+    preparePage(page);
     await page.setViewport({ width: 1280, height: 800 });
-    await page.goto(home, { waitUntil: "networkidle0" });
-    await page.waitForSelector("#docs-search-input");
-    await page.click("#docs-search-input");
-    await page.type("#docs-search-input", "Getting started");
-    await page.waitForSelector(".docs-search-result-link");
-    const hrefs = await page.$$eval(".docs-search-result-link", (links) =>
-      links.map((link) => link.getAttribute("href") || ""));
+    await page.goto(home, { waitUntil: "networkidle0", timeout: BROWSER_TIMEOUT_MS });
+    await page.waitForSelector("#docs-search-input", { timeout: BROWSER_TIMEOUT_MS });
+    await realClick(page, "#docs-search-input");
+    await page.type("#docs-search-input", "Getting started", { delay: 0 });
+    await page.waitForSelector(".docs-search-result-link", { timeout: BROWSER_TIMEOUT_MS });
+    const hrefs = await withTimeout(page.$$eval(".docs-search-result-link", (links) =>
+      links.map((link) => link.getAttribute("href") || "")), BROWSER_TIMEOUT_MS, "search hrefs");
     if (hrefs.length === 0) fail("search for 'Getting started' produced no result links");
     for (const href of hrefs) {
       if (!href.startsWith("/gosti/")) {
         fail("search result link is not under /gosti/: " + href);
       }
     }
+    if (hrefs.length > 1) {
+      await withTimeout(page.keyboard.press("ArrowDown"), BROWSER_TIMEOUT_MS, "ArrowDown");
+      await page.waitForFunction((previous) => {
+        const selected = document.querySelector(
+          ".docs-search-result-active .docs-search-result-link, li[aria-selected='true'] .docs-search-result-link");
+        const href = selected ? (selected.getAttribute("href") || "") : "";
+        return href.length > 0 && href !== previous;
+      }, { timeout: BROWSER_TIMEOUT_MS }, hrefs[0]);
+    }
+    const selectedHref = await withTimeout(
+      page.evaluate(selectedSearchHref), BROWSER_TIMEOUT_MS, "selected search href");
+    if (!selectedHref) fail("search produced no selected result");
+    else if (!selectedHref.startsWith("/gosti/")) {
+      fail("selected search result is not under /gosti/: " + selectedHref);
+    }
     const before = page.url();
     await Promise.all([
-      page.waitForNavigation({ waitUntil: "networkidle0" }).catch(() => null),
-      page.keyboard.press("Enter"),
+      page.waitForNavigation({ waitUntil: "networkidle0", timeout: BROWSER_TIMEOUT_MS }),
+      withTimeout(page.keyboard.press("Enter"), BROWSER_TIMEOUT_MS, "Enter"),
     ]);
     const opened = page.url();
     if (opened === before) fail("Enter did not navigate away from the search page");
-    if (!opened.includes("/gosti/")) {
-      fail("Enter opened an address without /gosti/: " + opened);
+    if (selectedHref && pathOf(opened, origin) !== pathOf(selectedHref, origin)) {
+      fail("Enter opened " + opened + " instead of the selected result " + selectedHref);
     }
-    if (failures.filter((f) => f.startsWith("search") || f.startsWith("Enter")).length === 0) {
-      console.log("search prefix ok: " + hrefs[0] + " / " + opened);
+    if (failures.filter((f) => f.startsWith("search") || f.startsWith("Enter") || f.startsWith("selected")).length === 0) {
+      console.log("search prefix ok: " + selectedHref + " / " + opened);
     }
-    await page.close();
+    await withTimeout(page.close(), BROWSER_TIMEOUT_MS, "close search page");
   }
 
   // --- drawer at 400 px ----------------------------------------------------
   {
-    const page = await browser.newPage();
+    const page = await withTimeout(browser.newPage(), BROWSER_TIMEOUT_MS, "new drawer page");
+    preparePage(page);
     await page.setViewport({ width: 400, height: 800 });
-    await page.goto(home, { waitUntil: "networkidle0" });
-    const toggle = await page.$(".docs-nav-drawer-toggle");
-    const body = await page.$(".docs-nav-drawer-body");
+    await page.goto(home, { waitUntil: "networkidle0", timeout: BROWSER_TIMEOUT_MS });
+    const toggle = await withTimeout(page.$(".docs-nav-drawer-toggle"), BROWSER_TIMEOUT_MS, "drawer toggle");
+    const body = await withTimeout(page.$(".docs-nav-drawer-body"), BROWSER_TIMEOUT_MS, "drawer body");
     if (!toggle) fail("built page has no .docs-nav-drawer-toggle");
     else if (!body) fail("built page has no .docs-nav-drawer-body");
     else {
-      const initiallyOpen = await page.$eval(".docs-nav-drawer-body",
-        (el) => el.getAttribute("data-open") === "true");
+      const initiallyOpen = await withTimeout(page.$eval(".docs-nav-drawer-body",
+        (el) => el.getAttribute("data-open") === "true"), BROWSER_TIMEOUT_MS, "drawer initial state");
       if (initiallyOpen) fail("drawer started open");
-      // The published stylesheet can stretch the toggle; click the element
-      // itself so the test exercises the wired handler at this viewport.
-      await page.$eval(".docs-nav-drawer-toggle", (el) => el.click());
-      const opened = await page.$eval(".docs-nav-drawer-body",
-        (el) => el.getAttribute("data-open") === "true");
-      const expanded = await page.$eval(".docs-nav-drawer-toggle",
-        (el) => el.getAttribute("aria-expanded") === "true");
+      // A real pointer click at a visible point of the button. The published
+      // stylesheet stretches the toggle, so the click uses the intersection of
+      // the button with the viewport rather than the off-screen box centre.
+      // Closing is Escape: once open, the drawer covers its own button, which
+      // is an isonim-docs layout issue and is not worked around here.
+      await realClick(page, ".docs-nav-drawer-toggle");
+      const opened = await withTimeout(page.$eval(".docs-nav-drawer-body",
+        (el) => el.getAttribute("data-open") === "true"), BROWSER_TIMEOUT_MS, "drawer open state");
+      const expanded = await withTimeout(page.$eval(".docs-nav-drawer-toggle",
+        (el) => el.getAttribute("aria-expanded") === "true"), BROWSER_TIMEOUT_MS, "drawer aria");
       if (!opened) fail("menu button did not open the drawer at 400px");
       else if (!expanded) fail("menu button did not set aria-expanded=true");
       else {
-        await page.$eval(".docs-nav-drawer-toggle", (el) => el.click());
-        const closed = await page.$eval(".docs-nav-drawer-body",
-          (el) => el.getAttribute("data-open") !== "true");
-        if (!closed) fail("menu button did not close the drawer at 400px");
+        await withTimeout(page.keyboard.press("Escape"), BROWSER_TIMEOUT_MS, "Escape");
+        await page.waitForFunction(() => {
+          const drawer = document.querySelector(".docs-nav-drawer-body");
+          return drawer && drawer.getAttribute("data-open") !== "true";
+        }, { timeout: BROWSER_TIMEOUT_MS });
+        const closed = await withTimeout(page.$eval(".docs-nav-drawer-body",
+          (el) => el.getAttribute("data-open") !== "true"), BROWSER_TIMEOUT_MS, "drawer closed state");
+        if (!closed) fail("Escape did not close the drawer at 400px");
         else console.log("drawer ok at 400px");
       }
     }
-    await page.close();
+    await withTimeout(page.close(), BROWSER_TIMEOUT_MS, "close drawer page");
   }
 
   // --- copy code -----------------------------------------------------------
   {
     // Headless Chrome drops clipboard permission after earlier pages close,
     // so grant it again on a focused page before the copy click.
-    await context.overridePermissions(origin, [
+    await withTimeout(context.overridePermissions(origin, [
       "clipboard-read",
       "clipboard-write",
       "clipboard-sanitized-write",
-    ]);
-    const page = await browser.newPage();
-    await page.bringToFront();
+    ]), BROWSER_TIMEOUT_MS, "copy permissions");
+    const page = await withTimeout(browser.newPage(), BROWSER_TIMEOUT_MS, "new copy page");
+    preparePage(page);
+    await withTimeout(page.bringToFront(), BROWSER_TIMEOUT_MS, "bring copy page to front");
     await page.setViewport({ width: 1280, height: 800 });
-    await page.goto(gettingStarted, { waitUntil: "networkidle0" });
-    const btn = await page.$(".docs-md-code-copy");
+    await page.goto(gettingStarted, { waitUntil: "networkidle0", timeout: BROWSER_TIMEOUT_MS });
+    const btn = await withTimeout(page.$(".docs-md-code-copy"), BROWSER_TIMEOUT_MS, "copy button");
     if (!btn) fail("getting-started page has no .docs-md-code-copy button");
     else {
-      const expected = await page.$eval(".docs-md-code-block", (wrapper) => {
+      const expected = await withTimeout(page.$eval(".docs-md-code-block", (wrapper) => {
         const code = wrapper.querySelector("pre code, pre");
         return code ? code.textContent : "";
-      });
+      }), BROWSER_TIMEOUT_MS, "code block text");
       if (!expected) fail("copy button has no code text beside it");
       else {
-        await page.$eval(".docs-md-code-copy", (el) => el.click());
+        await realClick(page, ".docs-md-code-copy");
         let written = "";
-        for (let i = 0; i < 20; i++) {
-          written = await page.evaluate(() => navigator.clipboard.readText());
+        const deadline = Date.now() + BROWSER_TIMEOUT_MS;
+        while (Date.now() < deadline) {
+          written = await withTimeout(
+            page.evaluate(() => navigator.clipboard.readText()),
+            BROWSER_TIMEOUT_MS, "clipboard read");
           if (written) break;
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
@@ -204,10 +320,10 @@ try {
         else console.log("copy button ok");
       }
     }
-    await page.close();
+    await withTimeout(page.close(), BROWSER_TIMEOUT_MS, "close copy page");
   }
 } finally {
-  await browser.close();
+  await withTimeout(browser.close(), BROWSER_TIMEOUT_MS, "close browser");
   server.close();
 }
 

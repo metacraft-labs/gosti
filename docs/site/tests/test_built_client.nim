@@ -5,9 +5,9 @@
 ## Builds the real `content/` with `src/build.nim` (the same recipe `just
 ## build` runs: SSG plus the compiled `src/main.nim` bundle) and then drives
 ## that bundle in headless Chrome: a search result's link and the address
-## Enter opens stay under `/gosti/`, the menu button opens and closes the
-## drawer at a 400 px viewport, and a copy-code button writes the block to
-## the clipboard.
+## Enter opens stay under `/gosti/` and match the selected result, a real
+## click opens the drawer at a 400 px viewport, Escape closes it, and a
+## copy-code button writes the block to the clipboard.
 ##
 ## The search assertion is the one today's hand-written `src/main.nim` fails:
 ## it navigates with the bare route and never prefixes `/gosti`.
@@ -15,7 +15,7 @@
 ## Run from the site package root:
 ## `nim c -r --hints:off tests/test_built_client.nim`.
 
-import std/[os, osproc, strutils, unittest]
+import std/[os, osproc, strtabs, streams, strutils, unittest]
 
 proc siteRoot(): string =
   currentSourcePath().parentDir().parentDir()
@@ -38,6 +38,35 @@ proc puppeteerRoot(): string =
     raise newException(IOError, "puppeteer-core did not install into " & cached)
   cache
 
+proc currentEnvTable(): StringTableRef =
+  result = newStringTable(modeCaseSensitive)
+  for key, val in envPairs():
+    result[key] = val
+
+proc builtClientScript(): string =
+  let assets = "public" / "assets"
+  if not dirExists(assets): return ""
+  for kind, path in walkDir(assets):
+    if kind != pcFile: continue
+    let name = path.extractFilename()
+    if name.startsWith("app.") and name.endsWith(".js"):
+      return path
+  ""
+
+proc runHarness(node, harness, publicDir, moduleRoot: string): tuple[output: string, code: int] =
+  ## Launch Node with an argument list and PUPPETEER_ROOT in the child
+  ## environment, so the test does not need a POSIX shell.
+  var env = currentEnvTable()
+  env["PUPPETEER_ROOT"] = moduleRoot
+  let process = startProcess(node, workingDir = siteRoot(),
+    args = [harness, publicDir], env = env,
+    options = {poStdErrToStdOut, poUsePath})
+  try:
+    result.output = process.outputStream.readAll()
+    result.code = process.waitForExit()
+  finally:
+    process.close()
+
 suite "gosti docs built client under /gosti":
   setup:
     setCurrentDir(siteRoot())
@@ -51,14 +80,16 @@ suite "gosti docs built client under /gosti":
 
     let home = readFile("public" / "index.html")
     check "href=\"/gosti/" in home
+    let clientScript = builtClientScript()
+    require clientScript.len > 0
+    require fileExists(clientScript)
+    check clientScript.extractFilename() in home
 
     let moduleRoot = puppeteerRoot()
     let node = findExe("node")
     check node.len > 0
     let harness = siteRoot() / "tests" / "built_client_dom.mjs"
-    let cmd = "PUPPETEER_ROOT=" & quoteShell(moduleRoot) & " " & quoteShell(node) &
-      " " & quoteShell(harness) & " " & quoteShell(siteRoot() / "public")
-    let (domOut, domCode) = execCmdEx(cmd)
+    let (domOut, domCode) = runHarness(node, harness, siteRoot() / "public", moduleRoot)
     checkpoint domOut
     check domCode == 0
     check "search prefix ok" in domOut
