@@ -574,6 +574,42 @@ proc instanceDirOwnerAlive*(vmDir: string): bool =
   else:
     return pidAlive(ephemeralPidFromName(extractFilename(vmDir)))
 
+type
+  QwaHeldInstanceLock* = object
+    fd*: cint
+    held*: bool
+
+proc releaseHeldInstanceLock*(lock: var QwaHeldInstanceLock) =
+  ## Drop a lock taken by ``tryHoldDeadInstanceLock``.
+  when defined(posix):
+    if lock.fd >= 0:
+      discard c_flock(lock.fd, LockUnlock)
+      discard posix.close(lock.fd)
+      lock.fd = -1
+  lock.held = false
+
+proc tryHoldDeadInstanceLock*(vmDir: string): QwaHeldInstanceLock =
+  ## If the launcher is gone, take the instance lock and KEEP holding it.
+  ## ``held`` is false when the owner is alive or liveness cannot be proven,
+  ## so prune can spare the folder. The caller must release a held lock.
+  result.fd = -1
+  result.held = false
+  when defined(posix):
+    let lockPath = qwaInstanceLockPath(vmDir)
+    if fileExists(lockPath):
+      let fd = posix.open(lockPath.cstring, O_RDWR or O_CLOEXEC, Mode(0o600))
+      if fd < 0:
+        return
+      if c_flock(fd, LockExclusive or LockNonBlock) != 0:
+        discard posix.close(fd)
+        return
+      result.fd = fd
+      result.held = true
+      return
+    result.held = not pidAlive(ephemeralPidFromName(extractFilename(vmDir)))
+  else:
+    result.held = not pidAlive(ephemeralPidFromName(extractFilename(vmDir)))
+
 proc tcpPortAvailable(port: int): bool =
   try:
     var s = newSocket()
@@ -1271,27 +1307,32 @@ type
     pid: int
     token: string
 
-proc readQwaInstanceProcesses(vmDir: string): tuple[found: bool,
+proc readQwaInstanceProcesses(vmDir: string): tuple[ok, found: bool,
     procs: seq[QwaRecordedProcess]] =
+  ## ``ok`` is false when the record exists but cannot be trusted. ``found``
+  ## is true when a record file is present. A missing record is the legacy
+  ## case and is still ``ok``.
+  result.ok = true
   let path = qwaInstanceProcsPath(vmDir)
   if not fileExists(path):
-    return (false, @[])
+    return (true, false, @[])
   result.found = true
   try:
     for line in readFile(path).splitLines():
       let parts = line.splitWhitespace()
-      if parts.len < 2 or parts[0].startsWith("#"):
+      if parts.len == 0 or parts[0].startsWith("#"):
         continue
+      if parts.len < 2:
+        return (false, true, @[])
       var rec = QwaRecordedProcess(role: parts[0], token: "")
       try: rec.pid = parseInt(parts[1])
-      except ValueError: continue
+      except ValueError:
+        return (false, true, @[])
       if parts.len >= 3:
         rec.token = parts[2]
       result.procs.add(rec)
   except CatchableError:
-    # Unreadable record: treat as present but empty so the caller fails
-    # closed rather than deleting under an unknown process.
-    result.procs = @[]
+    return (false, true, @[])
 
 proc qwaProcessIsZombie*(pid: int): bool =
   ## True when ``pid`` exists only as a zombie. ``kill(pid, 0)`` still
@@ -1469,19 +1510,6 @@ proc folderHasUnrecordedLiveProcess(vmDir: string,
       return (true, true)
   (true, false)
 
-proc recordIsComplete(procs: seq[QwaRecordedProcess]): bool =
-  ## Per-job launch records both children. A record that names only one of
-  ## them is from a launcher that died mid-start and must not authorise
-  ## deletion.
-  var sawQemu = false
-  var sawSwtpm = false
-  for rec in procs:
-    if rec.role == "qemu":
-      sawQemu = true
-    elif rec.role == "swtpm":
-      sawSwtpm = true
-  sawQemu and sawSwtpm
-
 proc folderScanAllowsRemoval(vmDir: string, ignorePids: seq[int] = @[]): bool =
   let scan = folderHasUnrecordedLiveProcess(vmDir, ignorePids)
   scan.scanOk and not scan.live
@@ -1490,13 +1518,15 @@ proc reapOrphanedInstanceProcesses*(vmDir: string, dryRun: bool): bool =
   ## Stop processes that belong to an instance whose launcher is gone.
   ## Returns true when the folder is safe to remove. Returns false when a
   ## recorded process is still running, identity cannot be proven, a stop
-  ## times out, the record is incomplete, or a process still uses the
-  ## folder. ``dryRun`` never signals: it only answers whether a real reap
-  ## could prove the processes gone or stoppable.
+  ## times out, the record cannot be trusted, or a process still uses the
+  ## folder. ``dryRun`` never signals: it uses the same identity and scan
+  ## rules as a real reap, and ignores only those recorded pids a real reap
+  ## would stop.
   let recorded = readQwaInstanceProcesses(vmDir)
+  if not recorded.ok:
+    return false
+  var stoppable: seq[int] = @[]
   if recorded.found:
-    if recorded.procs.len == 0 or not recordIsComplete(recorded.procs):
-      return false
     for rec in recorded.procs:
       let state = processMatchesRecord(rec.pid, rec.token)
       if not state.alive:
@@ -1504,29 +1534,23 @@ proc reapOrphanedInstanceProcesses*(vmDir: string, dryRun: bool): bool =
       if not state.proven:
         return false
       if not state.matches:
-        # Recycled pid: the recorded process is gone. Do not signal.
+        # Recycled pid: the recorded process is gone. Do not signal, and
+        # do not hide that pid from the folder scan.
         continue
+      stoppable.add(rec.pid)
       if dryRun:
         continue
       if not stopMatchingProcess(rec.pid, rec.token, timeoutSec = 2.0):
         return false
-    if dryRun:
-      # Dry-run does not stop anything, so a still-running recorded
-      # process is reported as reclaimable only when a real reap could
-      # stop it. The folder scan still runs: an unrecorded user of the
-      # folder keeps it.
-      var recordedPids: seq[int] = @[]
+    if not dryRun:
       for rec in recorded.procs:
-        recordedPids.add(rec.pid)
-      return folderScanAllowsRemoval(vmDir, recordedPids)
-    for rec in recorded.procs:
-      let state = processMatchesRecord(rec.pid, rec.token)
-      if state.alive and (not state.proven or state.matches):
-        return false
-    return folderScanAllowsRemoval(vmDir)
-  # Earlier versions wrote no record. Do not signal on a scan, and do not
-  # delete while a process still appears to belong to the folder.
-  folderScanAllowsRemoval(vmDir)
+        let state = processMatchesRecord(rec.pid, rec.token)
+        if state.alive and (not state.proven or state.matches):
+          return false
+  # Incomplete records are inspected the same way: a live matching child is
+  # stopped, then the folder is scanned for anyone the record did not name.
+  # Dry-run and the real run share this scan and ignore only ``stoppable``.
+  folderScanAllowsRemoval(vmDir, stoppable)
 
 # ---------------------------------------------------------------------------
 # Process liveness — Runner-Fleet-M3-ARM-Wave MA8.

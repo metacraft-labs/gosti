@@ -14,13 +14,16 @@
 ##   * qemu-windows-arm instance dirs carry a per-instance advisory lock; a
 ##     held lock means the owner is alive (race-free, PID-recycle proof).
 ##     The lock is close-on-exec, so a surviving QEMU does not keep it.
-##     Once the owner is gone, prune stops the instance's recorded
-##     processes only when pid AND start time still match, then removes
-##     the folder. An unproven identity, a stop that times out, an
-##     incomplete record, or a folder that still has a process using it
-##     is reported live and left in place.
-##     A VM whose handle was saved by ``run --ephemeral --keep`` belongs
-##     to that handle until ``ephemeral-destroy`` removes it: prune does
+##     Once the owner is gone, prune holds that lock, then reads the keep
+##     stores, then stops the instance's recorded processes only when pid
+##     AND start time still match, then removes the folder. Dry-run and
+##     the real run share that decision. An unproven identity, a stop
+##     that times out, an unreadable or malformed store or process
+##     record, or a folder that still has a process using it is reported
+##     live and left in place.
+##     A VM kept by ``run --ephemeral --keep`` or by
+##     ``crud create_vm --backend qemu-windows-arm`` belongs to that
+##     saved handle until the matching destroy removes it: prune does
 ##     not stop its processes or delete its folder, even after the
 ##     launcher has exited and the age guard has lapsed. Other commands
 ##     that leave a guest running are outside this qemu-windows-arm
@@ -38,8 +41,11 @@
 ##     live VM — see that proc's doc comment.
 
 import std/[json, options, os, sets, strutils, times]
+when defined(posix):
+  import std/posix
 import ./backends/qemu_windows_arm
 import ./backends/tart
+import ./crud_store
 import ./ephemeral_handle
 
 type
@@ -128,40 +134,95 @@ proc resolvedPath(path: string): string =
     except CatchableError:
       return path
 
-proc qemuKeptHandleIndex(): tuple[ok: bool, names: HashSet[string],
+proc dirIsReadable(dir: string): bool =
+  ## ``walkDir`` yields nothing for a directory that cannot be read, which
+  ## would look like an empty store. Treat that as unreadable instead.
+  if not dirExists(dir):
+    return true
+  when defined(posix):
+    return access(dir.cstring, R_OK or X_OK) == 0
+  else:
+    try:
+      for _, _ in walkDir(dir):
+        discard
+      return true
+    except CatchableError:
+      return false
+
+proc rememberKeptHandle(doc: JsonNode, names, dirs: var HashSet[string]): bool =
+  ## Record a kept instance from a handle object. False when ``doc`` is not
+  ## an object prune can trust.
+  if doc.isNil or doc.kind != JObject:
+    return false
+  let name = doc{"name"}.getStr("")
+  if name.len > 0:
+    names.incl(name)
+  if doc.hasKey("extra") and doc["extra"].kind == JObject and
+      doc["extra"].hasKey("vmDir") and doc["extra"]["vmDir"].kind == JString:
+    let vmDir = doc["extra"]["vmDir"].getStr("")
+    if vmDir.len > 0:
+      dirs.incl(resolvedPath(vmDir))
+      dirs.incl(vmDir)
+  true
+
+proc qemuKeptStoreIndex(): tuple[ok: bool, names: HashSet[string],
     dirs: HashSet[string]] =
-  ## qemu-windows-arm instances kept by ``run --ephemeral --keep``. ``ok``
-  ## is false when the handle store cannot be read: prune then keeps every
-  ## candidate rather than guessing that none of them were kept.
+  ## qemu-windows-arm instances kept by ``run --ephemeral --keep`` or by
+  ## ``crud create_vm``. ``ok`` is false when either store cannot be read
+  ## or a record is malformed: prune then keeps every candidate rather
+  ## than guessing that none of them were kept.
   result.ok = true
   result.names = initHashSet[string]()
   result.dirs = initHashSet[string]()
-  let dir = ephemeralStateRoot() / sanitizeKey("qemu-windows-arm")
-  if not dirExists(dir):
-    return
-  try:
-    for kind, path in walkDir(dir):
-      if kind != pcFile or not path.endsWith(".json"):
-        continue
-      var doc: JsonNode
-      try:
-        doc = parseFile(path)
-      except CatchableError:
-        result.ok = false
-        return
-      let name = doc{"name"}.getStr("")
-      if name.len > 0:
-        result.names.incl(name)
-      if doc.hasKey("extra") and doc["extra"].kind == JObject and
-          doc["extra"].hasKey("vmDir") and doc["extra"]["vmDir"].kind == JString:
-        let vmDir = doc["extra"]["vmDir"].getStr("")
-        if vmDir.len > 0:
-          result.dirs.incl(resolvedPath(vmDir))
-          result.dirs.incl(vmDir)
-  except CatchableError:
-    result.ok = false
+  let handleDir = ephemeralStateRoot() / sanitizeKey("qemu-windows-arm")
+  if dirExists(handleDir):
+    if not dirIsReadable(handleDir):
+      result.ok = false
+      return
+    try:
+      for _, path in walkDir(handleDir):
+        if not path.endsWith(".json"):
+          continue
+        var doc: JsonNode
+        try:
+          doc = parseFile(path)
+        except CatchableError:
+          result.ok = false
+          return
+        if not rememberKeptHandle(doc, result.names, result.dirs):
+          result.ok = false
+          return
+    except CatchableError:
+      result.ok = false
+      return
+  let crudDir = newCrudStore(crudStateRoot()).backendDir("qemu-windows-arm")
+  if dirExists(crudDir):
+    if not dirIsReadable(crudDir):
+      result.ok = false
+      return
+    try:
+      for _, path in walkDir(crudDir):
+        let fname = extractFilename(path)
+        if not fname.endsWith(".json") or fname.startsWith("."):
+          continue
+        var doc: JsonNode
+        try:
+          doc = parseFile(path)
+        except CatchableError:
+          result.ok = false
+          return
+        if doc.isNil or doc.kind != JObject:
+          result.ok = false
+          return
+        if not doc.hasKey("handle") or doc["handle"].kind == JNull:
+          continue
+        if not rememberKeptHandle(doc["handle"], result.names, result.dirs):
+          result.ok = false
+          return
+    except CatchableError:
+      result.ok = false
 
-proc qemuInstanceKeptByHandle(path, name: string,
+proc qemuInstanceKeptByStore(path, name: string,
     kept: tuple[ok: bool, names: HashSet[string], dirs: HashSet[string]]): bool =
   if not kept.ok:
     return true
@@ -171,45 +232,68 @@ proc qemuInstanceKeptByHandle(path, name: string,
     return true
   false
 
+type
+  QemuInstancePruneDecision = enum
+    qipdLive
+    qipdFresh
+    qipdRemove
+
+proc decideQemuInstancePrune(path, name: string, ageSec: int,
+    dryRun: bool): QemuInstancePruneDecision =
+  ## The single prune decision for one qemu-windows-arm instance folder.
+  ## Dry-run and the real run both call this; ``dryRun`` only suppresses
+  ## signalling. The caller holds the instance lock across this call and
+  ## across any later deletion.
+  ##
+  ## Keep the folder when:
+  ##   * a keep store cannot be read or a record is not a JSON object;
+  ##   * an ephemeral handle or CRUD record still names this instance;
+  ##   * the folder is younger than the age guard;
+  ##   * a recorded process identity cannot be proven, a stop times out,
+  ##     or a process still uses the folder.
+  let kept = qemuKeptStoreIndex()
+  if qemuInstanceKeptByStore(path, name, kept):
+    return qipdLive
+  if ageSec > 0 and instanceAgeSec(name, path) < ageSec:
+    return qipdFresh
+  if not reapOrphanedInstanceProcesses(path, dryRun):
+    return qipdLive
+  qipdRemove
+
 proc pruneQemuInstances(scope: PruneScope, ageSec: int, rep: var PruneReport) =
   let stateDir =
     if scope.stateDir.len > 0: scope.stateDir else: defaultStateDir()
   let instancesDir = stateDir / "instances"
   if not dirExists(instancesDir):
     return
-  let kept = qemuKeptHandleIndex()
   for kind, path in walkDir(instancesDir):
     if kind != pcDir:
       continue
     let name = extractFilename(path)
     if scope.ephemeralPrefix.len > 0 and not name.startsWith(scope.ephemeralPrefix):
       continue
-    if instanceDirOwnerAlive(path):
+    # Take the launcher lock first and hold it through the store read and
+    # the deletion. A --keep launcher that saves its handle and exits
+    # cannot slip in between those steps.
+    var held = tryHoldDeadInstanceLock(path)
+    if not held.held:
       rep.liveInstanceDirs.add(path)
       continue
-    # A saved handle owns the VM after `run --ephemeral --keep` returns.
-    # The launcher is gone and the lock is free; prune must still leave
-    # the guest and its disk alone until ephemeral-destroy.
-    if qemuInstanceKeptByHandle(path, name, kept):
-      rep.liveInstanceDirs.add(path)
-      continue
-    if ageSec > 0 and instanceAgeSec(name, path) < ageSec:
-      rep.freshInstanceDirs.add(path)
-      continue
-    # Owner is gone and the folder is in scope and old enough. Stop the
-    # instance processes before deleting: with close-on-exec the lock no
-    # longer means QEMU has exited. Age and prefix were checked first, so
-    # a fresh or out-of-scope folder is never signalled. dryRun signals
-    # nothing.
-    if not reapOrphanedInstanceProcesses(path, scope.dryRun):
-      rep.liveInstanceDirs.add(path)
-      continue
-    let sz = dirSizeBytes(path)
-    if not scope.dryRun:
-      try: removeDir(path)
-      except CatchableError: continue
-    rep.removedInstanceDirs.add(path)
-    rep.bytesReclaimed += sz
+    try:
+      case decideQemuInstancePrune(path, name, ageSec, scope.dryRun)
+      of qipdLive:
+        rep.liveInstanceDirs.add(path)
+      of qipdFresh:
+        rep.freshInstanceDirs.add(path)
+      of qipdRemove:
+        let sz = dirSizeBytes(path)
+        if not scope.dryRun:
+          try: removeDir(path)
+          except CatchableError: continue
+        rep.removedInstanceDirs.add(path)
+        rep.bytesReclaimed += sz
+    finally:
+      releaseHeldInstanceLock(held)
 
 proc pruneTartClones(scope: PruneScope, ageSec: int, rep: var PruneReport) =
   ## Reap ephemeral clones that ``tart list`` CAN see.
