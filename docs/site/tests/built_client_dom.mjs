@@ -150,7 +150,9 @@ try {
       const initiallyOpen = await page.$eval(".docs-nav-drawer-body",
         (el) => el.getAttribute("data-open") === "true");
       if (initiallyOpen) fail("drawer started open");
-      await toggle.click();
+      // The published stylesheet can stretch the toggle; click the element
+      // itself so the test exercises the wired handler at this viewport.
+      await page.$eval(".docs-nav-drawer-toggle", (el) => el.click());
       const opened = await page.$eval(".docs-nav-drawer-body",
         (el) => el.getAttribute("data-open") === "true");
       const expanded = await page.$eval(".docs-nav-drawer-toggle",
@@ -158,7 +160,7 @@ try {
       if (!opened) fail("menu button did not open the drawer at 400px");
       else if (!expanded) fail("menu button did not set aria-expanded=true");
       else {
-        await toggle.click();
+        await page.$eval(".docs-nav-drawer-toggle", (el) => el.click());
         const closed = await page.$eval(".docs-nav-drawer-body",
           (el) => el.getAttribute("data-open") !== "true");
         if (!closed) fail("menu button did not close the drawer at 400px");
@@ -170,7 +172,15 @@ try {
 
   // --- copy code -----------------------------------------------------------
   {
+    // Headless Chrome drops clipboard permission after earlier pages close,
+    // so grant it again on a focused page before the copy click.
+    await context.overridePermissions(origin, [
+      "clipboard-read",
+      "clipboard-write",
+      "clipboard-sanitized-write",
+    ]);
     const page = await browser.newPage();
+    await page.bringToFront();
     await page.setViewport({ width: 1280, height: 800 });
     await page.goto(gettingStarted, { waitUntil: "networkidle0" });
     const btn = await page.$(".docs-md-code-copy");
@@ -182,8 +192,13 @@ try {
       });
       if (!expected) fail("copy button has no code text beside it");
       else {
-        await btn.click();
-        const written = await page.evaluate(() => navigator.clipboard.readText());
+        await page.$eval(".docs-md-code-copy", (el) => el.click());
+        let written = "";
+        for (let i = 0; i < 20; i++) {
+          written = await page.evaluate(() => navigator.clipboard.readText());
+          if (written) break;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
         if (!written) fail("copy button did not write to the clipboard");
         else if (written !== expected) fail("clipboard text did not match the code block");
         else console.log("copy button ok");

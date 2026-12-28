@@ -45,9 +45,9 @@ suite "gosti docs built client under /gosti":
   test "search links, Enter, the phone menu and copy-code work on the built site":
     let (buildOut, buildCode) = execCmdEx("nim c -r --hints:off -o:build/build src/build.nim")
     checkpoint buildOut
-    check buildCode == 0
-    check fileExists("public" / "index.html")
-    check fileExists("public" / "getting_started" / "getting-started" / "index.html")
+    require buildCode == 0
+    require fileExists("public" / "index.html")
+    require fileExists("public" / "getting_started" / "getting-started" / "index.html")
 
     let home = readFile("public" / "index.html")
     check "href=\"/gosti/" in home
