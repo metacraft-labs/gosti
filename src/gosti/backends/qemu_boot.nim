@@ -659,6 +659,10 @@ proc qemuBootShellCommand*(qemuCmd: string, args: seq[string],
 
 method probeAvailability*(b: QemuBootBackend): bool =
   when defined(linux) or defined(macosx):
+    # A binary that is not installed is unavailable without a launch. serve
+    # probes every backend on each /v1/info and /v1/manifest request.
+    if findExe(b.qemuCmd).len == 0 or findExe(b.qemuImgCmd).len == 0:
+      return false
     try:
       let q = runProcessCapture(@[b.qemuCmd, "--version"],
                                 timeoutSec = b.probeTimeoutSec)

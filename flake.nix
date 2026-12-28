@@ -5,10 +5,17 @@
   description = "gosti — cross-platform VM lifecycle orchestration library";
 
   inputs = {
-    # nixos-modules is this repo's only upstream flake: nixpkgs, flake-parts and
-    # git-hooks all come through it, and so does the org's single reprobuild
-    # pin. Keep the lock fresh rather than adding a reprobuild input here.
-    nixos-modules.url = "github:metacraft-labs/devops-modules/dev";
+    # The org's single reprobuild pin: `pins/reprobuild.json`. nixos-modules
+    # reads it and exports the pinned flake as its `reprobuild` output; roll
+    # it forward with `nix flake update metacraft-github-actions`. This flake
+    # keeps no reprobuild pin of its own.
+    metacraft-github-actions.url = "github:metacraft-labs/metacraft-github-actions/dev";
+    # nixos-modules is this repo's only other upstream flake: nixpkgs,
+    # flake-parts and git-hooks all come through it.
+    nixos-modules = {
+      url = "github:metacraft-labs/devops-modules/dev";
+      inputs.metacraft-github-actions.follows = "metacraft-github-actions";
+    };
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
     flake-parts.follows = "nixos-modules/flake-parts";
     git-hooks.follows = "nixos-modules/git-hooks-nix";
@@ -48,6 +55,15 @@
               }
             else
               null;
+
+          # `repro` runs this repository's build and test graph (`just build`,
+          # `just test`). It is the reprobuild revision the org pin names, as
+          # CI's setup-dev-env installs it. The pinned reprobuild builds for
+          # no x86_64-darwin (its nixpkgs dropped that system), so there the
+          # shell has none.
+          pinnedRepro = pkgs.lib.optional (
+            inputs.nixos-modules.reprobuild.packages ? ${system}
+          ) inputs.nixos-modules.reprobuild.packages.${system}.default;
 
           backendTools =
             if pkgs.stdenv.isDarwin then
@@ -299,29 +315,31 @@
           devShells.default = pkgs.mkShell {
             RELEASE_PCRE_SRC = if pkgs.stdenv.isLinux then pkgs.pcre.src else "";
             buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.pcre ];
-            packages = [
-              pkgs.nodejs
-              pkgs.git
-              pkgs.just
-              pkgs.nim
-              pkgs.nimble
-              pkgs.nixfmt
-              pkgs.openssh
-              pkgs.pre-commit
-              pkgs.reuse
-              pkgs.sshpass
-              # guest-recipes/*/fetch-iso.sh use xorriso to validate that a
-              # Windows ISO carries a UEFI El Torito boot record.
-              pkgs.xorriso
-            ]
-            ++ backendTools
-            ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
-              pkgs.zig
-              pkgs.patchelf
-              pkgs.binutils
-              pkgs.dpkg
-              pkgs.rpm
-            ];
+            packages =
+              pinnedRepro
+              ++ [
+                pkgs.nodejs
+                pkgs.git
+                pkgs.just
+                pkgs.nim
+                pkgs.nimble
+                pkgs.nixfmt
+                pkgs.openssh
+                pkgs.pre-commit
+                pkgs.reuse
+                pkgs.sshpass
+                # guest-recipes/*/fetch-iso.sh use xorriso to validate that a
+                # Windows ISO carries a UEFI El Torito boot record.
+                pkgs.xorriso
+              ]
+              ++ backendTools
+              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+                pkgs.zig
+                pkgs.patchelf
+                pkgs.binutils
+                pkgs.dpkg
+                pkgs.rpm
+              ];
 
             shellHook = ''
               ${ownRepoOnly installGitHooks}

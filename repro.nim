@@ -129,7 +129,11 @@ package gosti:
         "nix build .#guest-linux-tpm --out-link build/test-tpm-guest",
         actionId = "gosti.test_tpm_guest",
         extraInputs = @["flake.nix", "flake.lock", "nix/guest-linux-tpm.nix"],
-        extraOutputs = @["build/test-tpm-guest"])
+        extraOutputs = @["build/test-tpm-guest"],
+        # Reprobuild refuses a build step the network, the host's unix
+        # sockets included, unless the step declares why it needs it.
+        networkEscapeHatch = "the step hands the build to the Nix daemon " &
+          "over its unix socket; the daemon fetches and substitutes")
       appendRegisteredActionToolIdentityRefs(tpmGuest.id, ["nix"])
 
     var testPrograms: seq[tuple[spec: TestSpec, binary: NimUnittestBinary]] = @[]

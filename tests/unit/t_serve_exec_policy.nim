@@ -1166,6 +1166,11 @@ suite "t_serve_exec_policy: Incus host RunQuota":
                       "'--incus-vm' is not allowed")
     check refusedWith(withRunQuota("--incus-register-host-runquota"),
                       "'--incus-register-host-runquota' is not allowed")
+    check refusedWith(@["run", "--ephemeral", "--backend", "libvirt",
+                        "--baseline", "garm-a1",
+                        "--libvirt-register-host-runquota", "--keep",
+                        "--log-format", "json"],
+                      "'--libvirt-register-host-runquota' is not allowed")
 
   test "the worker reads exactly what the policy admitted":
     let argv = withRunQuota("--incus-runquota-session", "ci/o/r/1.1/j",

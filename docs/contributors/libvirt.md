@@ -158,3 +158,82 @@ virsh --connect qemu:///system shutdown windows-runner-001
 - [`src/gosti/backends/libvirt.nim`](../../src/gosti/backends/libvirt.nim) — the backend implementation.
 - [`tests/integration/t_libvirt_backend.nim`](../../tests/integration/t_libvirt_backend.nim) — no-live-virsh smoke test.
 - [`guest-recipes/windows-x64-base/`](../../guest-recipes/windows-x64-base/) — the autounattend + helper scripts that produce the Win11 x64 baseline.
+
+## Registering a VM with the host RunQuota daemon
+
+`EphemeralCloneSpec.registerWithHostRunQuota` (CLI:
+`--libvirt-register-host-runquota`) accounts a libvirt VM on the host's
+RunQuota daemon for its whole life, as an Incus VM is (see
+`src/gosti/runquota_vm.nim`):
+
+- Only on the local `qemu:///session` (or `qemu+unix:///session`). A RunQuota
+  lease books memory and CPUs on THIS host, so a VM on another host (a remote
+  connection) must not be charged here; `qemu:///system`, the default, is
+  refused too. The refusal comes before anything is defined.
+- The domain gets a virtio vsock device. Its CID is `vsockCid`, or one libvirt
+  assigns when that is 0 (a guest RunQuota daemon links from it). A CID that
+  another VM of the host holds makes the kernel refuse the start.
+- After `virsh define` and before the first `virsh start`, a holder
+  (`runquota vm hold`) registers the shape and the create waits for the grant:
+  `cpus` vCPUs, and `memoryMB` plus `LibvirtQemuOverheadMiB`, the memory QEMU
+  itself holds beyond the guest's RAM. A refusal starts nothing and undefines
+  the domain.
+- After the start, the provider reads the QEMU pid from libvirt's pid file
+  (`qemuPidFile`: `$XDG_RUNTIME_DIR/libvirt/qemu/run/<name>.pid`) and the CID
+  from the live XML, and hands both to the holder, which then waits on that
+  process. The pid is checked first (`qemuProcessProblem`): the process runs,
+  its command name is a QEMU's, and it started no earlier than the start was
+  asked for, so a stale pid file, or a pid the kernel has given to another
+  process, fails the start instead of being registered.
+- The holder's restart probe (`LibvirtVmProcessProbeScript`) prints the QEMU
+  pid while the domain runs, `0` while it is defined but stopped, and nothing
+  once it is undefined. The holder also asks it when the provider ends before
+  reporting the VM (its stdin closes early): a VM that already runs stays
+  counted until it is gone.
+- Teardown (`cleanupAcquiredDomain`) reaps the holder AFTER the undefine: while
+  the domain is defined the probe says it may start again, and the holder
+  keeps the registration through its restart grace. A holder that fails or
+  does not exit in time is reported on stderr, never signalled by the
+  teardown. A domain the
+  teardown KEEPS (stopped, not removed) is not reaped: its holder follows a
+  restart in place, or releases when its grace ends. A failed start ends a
+  holder that never saw the VM's process, which releases: its stdin is
+  closed, and it is sent SIGTERM if it has not ended 10 s later. ONLY once
+  the cleanup removed the domain: after a refused cleanup the VM may still
+  run, so the holder is left to its probe, which holds the VM while it
+  runs, and the VM's later deletion reaps it.
+- The restart probe answers the QEMU pid while the domain has a QEMU
+  process (running, paused, shutting down or suspended to memory), and
+  fails, so the holder asks again, when it cannot read the pid file then.
+
+What the registration does NOT do: the VM is CHARGED, but not HELD to the
+lease's limits. QEMU is started by the user's session daemon (`virtqemud`) and
+runs in that daemon's cgroup, not in a cgroup of the lease: the host's
+accounting books the VM's memory and CPUs, but nothing caps what its QEMU
+uses beyond them. Moving QEMU into a lease's cgroup would move a process that
+libvirt owns; it is not done.
+
+### QEMU's own memory
+
+A registered VM is charged its RAM plus `LibvirtQemuOverheadMiB` (128 MiB),
+the memory its QEMU process holds beyond the RAM.
+
+- MEASURED (`LibvirtQemuOverheadMeasuredMiB`, 58 MiB): QEMU's peak resident
+  set (VmHWM) minus the guest's RAM, with the RAM allocated at the start
+  (`<memoryBacking><allocation mode='immediate'/>`). 58 MiB at 512 MiB of
+  RAM, 55 MiB at 1024 MiB: it does not grow with the RAM. One guest shape:
+  2 vCPUs, a virtio vsock device, a qcow2 overlay, user-mode networking.
+  The end-to-end test fails when a measurement exceeds the charge.
+- THE GUEST BOOTED NO OS. So no device did any I/O: the block layer's qcow2
+  caches and bounce buffers, and the network's and the vsock device's
+  queues, stayed unused. A running guest makes QEMU hold more.
+- THE MARGIN: the measured 58 MiB rounded up to 64, plus 64 MiB for that
+  unseen I/O. The second 64 MiB is chosen, not measured. Other devices,
+  more vCPUs, more disks, or a guest that does heavy I/O can need more. Measure again
+  with a booted guest before relying on it for such shapes.
+
+`gosti serve` does not admit the flag: the holder is a process on the daemon
+host. The end-to-end test `tests/e2e/t_libvirt_vm_runquota_register.nim` runs
+only against `qemu:///session`, with the session daemon started OUTSIDE the
+test's cgroup (the test fails if it runs inside), and prints where the daemon
+and each QEMU run.
