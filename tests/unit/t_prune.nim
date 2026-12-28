@@ -9,9 +9,67 @@
 ## files, the advisory lock) runs against the real filesystem and real
 ## ``flock``.
 
-import std/[os, strutils, tempfiles, times, unittest]
+import std/[os, osproc, strutils, tempfiles, times, unittest]
 import gosti
+import gosti/backends/qemu_windows_arm
 import gosti/prune
+when defined(posix):
+  import std/posix
+
+const
+  LockLauncherArg = "--qwa-lock-launcher"
+  LockLiveArg = "--qwa-lock-live"
+  OrphanPidName = ".orphan-pid"
+  LauncherReadyName = ".launcher-ready"
+
+when defined(posix):
+  proc runLockLauncher() =
+    ## Re-exec entry: take the instance lock the way a launcher does, start a
+    ## child that outlives this process (or stay alive as the owner), then
+    ## leave. Used by the prune tests so they never need a VM.
+    if paramCount() < 3:
+      quit(2)
+    let mode = paramStr(1)
+    let vmDir = paramStr(2)
+    let name = paramStr(3)
+    if mode notin [LockLauncherArg, LockLiveArg]:
+      return
+    let b = newQemuWindowsArmBackend()
+    b.acquireInstanceLock(name, vmDir)
+    if mode == LockLiveArg:
+      writeFile(vmDir / LauncherReadyName, $getCurrentProcessId())
+      while true:
+        sleep(1000)
+    # A child started after the lock is taken inherits every descriptor that
+    # was opened without close-on-exec. ``sleep`` stands in for QEMU.
+    let child = startProcess("/bin/sleep", args = @["120"],
+                             workingDir = vmDir, options = {})
+    noteQwaInstanceProcess(vmDir, "qemu", child.processID)
+    writeFile(vmDir / OrphanPidName, $child.processID)
+    quit(0)
+
+  proc waitForFile(path: string, timeoutMs: int): bool =
+    let deadline = epochTime() + timeoutMs.float / 1000.0
+    while epochTime() < deadline:
+      if fileExists(path):
+        return true
+      sleep(20)
+    false
+
+  proc waitUntilDead(pid: int, timeoutMs: int): bool =
+    let deadline = epochTime() + timeoutMs.float / 1000.0
+    while epochTime() < deadline:
+      if not pidAlive(pid):
+        return true
+      sleep(20)
+    not pidAlive(pid)
+
+  proc killIfAlive(pid: int) =
+    if pid > 0 and pidAlive(pid):
+      discard posix.kill(Pid(pid), SIGKILL)
+
+  if paramCount() >= 1 and paramStr(1) in [LockLauncherArg, LockLiveArg]:
+    runLockLauncher()
 
 const
   Prefix = "repro-vm-test-garm"
@@ -77,6 +135,208 @@ suite "prune: qemu-windows-arm instance dirs":
 
     check deadDir in rep.removedInstanceDirs
     check dirExists(deadDir)   # dry-run: still there
+
+  test "the instance lock is free once the launcher is gone":
+    # Today QEMU (here: sleep) inherits ``.instance.lock``, so a crashed
+    # launcher still looks alive and prune never reclaims the folder.
+    when defined(posix):
+      let root = createTempDir("gosti-lock-inherit-", "")
+      defer: removeDir(root)
+      let stateDir = root / "state"
+      createDir(stateDir / "instances")
+      let name = Prefix & "-" & $OldEpochMs & "-" & $DeadPid
+      let vmDir = mkInstance(stateDir, name, withLockFile = false)
+
+      let launcher = startProcess(getAppFilename(),
+        args = @[LockLauncherArg, vmDir, name], options = {})
+      check launcher.waitForExit(10_000) == 0
+      launcher.close()
+
+      let orphanPid = parseInt(readFile(vmDir / OrphanPidName).strip())
+      defer:
+        if pidAlive(orphanPid):
+          discard posix.kill(Pid(orphanPid), SIGKILL)
+      check pidAlive(orphanPid)
+      check not instanceDirOwnerAlive(vmDir)
+    else:
+      skip()
+
+  test "prune ends the orphaned child and removes the folder":
+    when defined(posix):
+      let root = createTempDir("gosti-prune-orphan-", "")
+      defer: removeDir(root)
+      let stateDir = root / "state"
+      createDir(stateDir / "instances")
+      let name = Prefix & "-" & $OldEpochMs & "-" & $DeadPid
+      let vmDir = mkInstance(stateDir, name, withLockFile = false)
+
+      let launcher = startProcess(getAppFilename(),
+        args = @[LockLauncherArg, vmDir, name], options = {})
+      check launcher.waitForExit(10_000) == 0
+      launcher.close()
+      let orphanPid = parseInt(readFile(vmDir / OrphanPidName).strip())
+      defer: killIfAlive(orphanPid)
+      check pidAlive(orphanPid)
+      check not instanceDirOwnerAlive(vmDir)
+
+      let rep = runPrune(PruneScope(
+        ephemeralPrefix: Prefix, stateDir: stateDir,
+        olderThanSec: 3600, backend: "qemu-windows-arm"))
+
+      check vmDir in rep.removedInstanceDirs
+      check not dirExists(vmDir)
+      check waitUntilDead(orphanPid, 5_000)
+    else:
+      skip()
+
+  test "a live launcher is spared and its child is not signalled":
+    when defined(posix):
+      let root = createTempDir("gosti-prune-live-launcher-", "")
+      defer: removeDir(root)
+      let stateDir = root / "state"
+      createDir(stateDir / "instances")
+      let name = Prefix & "-" & $OldEpochMs & "-" & $DeadPid
+      let vmDir = mkInstance(stateDir, name, withLockFile = false)
+
+      var launcher = startProcess(getAppFilename(),
+        args = @[LockLiveArg, vmDir, name], options = {})
+      defer:
+        if launcher.running:
+          launcher.terminate()
+          discard launcher.waitForExit(5_000)
+        launcher.close()
+      check waitForFile(vmDir / LauncherReadyName, 10_000)
+      let launcherPid = parseInt(readFile(vmDir / LauncherReadyName).strip())
+      check pidAlive(launcherPid)
+      check instanceDirOwnerAlive(vmDir)
+
+      let rep = runPrune(PruneScope(
+        ephemeralPrefix: Prefix, stateDir: stateDir,
+        olderThanSec: 3600, backend: "qemu-windows-arm"))
+
+      check vmDir in rep.liveInstanceDirs
+      check dirExists(vmDir)
+      check pidAlive(launcherPid)
+    else:
+      skip()
+
+  test "a reused pid whose record does not match is not signalled":
+    when defined(posix):
+      let root = createTempDir("gosti-prune-reused-pid-", "")
+      defer: removeDir(root)
+      let stateDir = root / "state"
+      createDir(stateDir / "instances")
+      let name = Prefix & "-" & $OldEpochMs & "-" & $DeadPid
+      let vmDir = mkInstance(stateDir, name, withLockFile = true)
+
+      let outsider = startProcess("/bin/sleep", args = @["120"], options = {})
+      defer:
+        if outsider.running:
+          outsider.terminate()
+          discard outsider.waitForExit(5_000)
+        outsider.close()
+      let pid = outsider.processID
+      check pidAlive(pid)
+      let realToken = qwaProcessStartToken(pid)
+      check realToken.len > 0
+      writeFile(qwaInstanceProcsPath(vmDir),
+                "qemu " & $pid & " reused-" & realToken & "\n")
+
+      let rep = runPrune(PruneScope(
+        ephemeralPrefix: Prefix, stateDir: stateDir,
+        olderThanSec: 3600, backend: "qemu-windows-arm"))
+
+      check pidAlive(pid)
+      check vmDir in rep.removedInstanceDirs
+      check not dirExists(vmDir)
+    else:
+      skip()
+
+  test "dry-run of an orphan signals nothing and deletes nothing":
+    when defined(posix):
+      let root = createTempDir("gosti-prune-orphan-dry-", "")
+      defer: removeDir(root)
+      let stateDir = root / "state"
+      createDir(stateDir / "instances")
+      let name = Prefix & "-" & $OldEpochMs & "-" & $DeadPid
+      let vmDir = mkInstance(stateDir, name, withLockFile = false)
+
+      let launcher = startProcess(getAppFilename(),
+        args = @[LockLauncherArg, vmDir, name], options = {})
+      check launcher.waitForExit(10_000) == 0
+      launcher.close()
+      let orphanPid = parseInt(readFile(vmDir / OrphanPidName).strip())
+      defer: killIfAlive(orphanPid)
+      check pidAlive(orphanPid)
+
+      let rep = runPrune(PruneScope(
+        ephemeralPrefix: Prefix, stateDir: stateDir,
+        olderThanSec: 3600, dryRun: true, backend: "qemu-windows-arm"))
+
+      check pidAlive(orphanPid)
+      check dirExists(vmDir)
+      check vmDir in rep.removedInstanceDirs
+    else:
+      skip()
+
+  test "a folder without a process record is kept while a process still uses it":
+    when defined(posix):
+      let root = createTempDir("gosti-prune-no-record-", "")
+      defer: removeDir(root)
+      let stateDir = root / "state"
+      createDir(stateDir / "instances")
+      let name = Prefix & "-" & $OldEpochMs & "-" & $DeadPid
+      let vmDir = mkInstance(stateDir, name, withLockFile = true)
+
+      let leftover = startProcess("/bin/sleep", args = @["120"],
+                                  workingDir = vmDir, options = {})
+      defer:
+        if leftover.running:
+          leftover.terminate()
+          discard leftover.waitForExit(5_000)
+        leftover.close()
+      check pidAlive(leftover.processID)
+      check not fileExists(qwaInstanceProcsPath(vmDir))
+      check not instanceDirOwnerAlive(vmDir)
+
+      let rep = runPrune(PruneScope(
+        ephemeralPrefix: Prefix, stateDir: stateDir,
+        olderThanSec: 3600, backend: "qemu-windows-arm"))
+
+      check leftover.running
+      check pidAlive(leftover.processID)
+      check dirExists(vmDir)
+      check vmDir in rep.liveInstanceDirs
+      check vmDir notin rep.removedInstanceDirs
+    else:
+      skip()
+
+  test "a fresh orphan is not signalled before the age guard":
+    when defined(posix):
+      let root = createTempDir("gosti-prune-fresh-orphan-", "")
+      defer: removeDir(root)
+      let stateDir = root / "state"
+      createDir(stateDir / "instances")
+      let name = Prefix & "-" & $(int64(epochTime() * 1000)) & "-" & $DeadPid
+      let vmDir = mkInstance(stateDir, name, withLockFile = false)
+
+      let launcher = startProcess(getAppFilename(),
+        args = @[LockLauncherArg, vmDir, name], options = {})
+      check launcher.waitForExit(10_000) == 0
+      launcher.close()
+      let orphanPid = parseInt(readFile(vmDir / OrphanPidName).strip())
+      defer: killIfAlive(orphanPid)
+      check pidAlive(orphanPid)
+
+      let rep = runPrune(PruneScope(
+        ephemeralPrefix: Prefix, stateDir: stateDir,
+        olderThanSec: 3600, backend: "qemu-windows-arm"))
+
+      check pidAlive(orphanPid)
+      check dirExists(vmDir)
+      check vmDir in rep.freshInstanceDirs
+    else:
+      skip()
 
 suite "prune: temp scratch files":
   test "age-sweeps matching tmp files, keeps recent and unrelated ones":

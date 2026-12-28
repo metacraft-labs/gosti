@@ -53,8 +53,11 @@ type
     qemuPids*: Table[string, int]
     swtpmPids*: Table[string, int]
     instanceLockFds*: Table[string, cint]  ## per-instance lock fds, held for
-                                            ## the instance lifetime; OS releases
-                                            ## them if this launcher crashes.
+                                            ## the instance lifetime. Opened
+                                            ## close-on-exec so swtpm and QEMU
+                                            ## do not inherit them; the OS
+                                            ## drops the lock when this
+                                            ## launcher exits or crashes.
 
 const
   DefaultQemuWindowsArmPrefix* = "repro-vm-qemu-windows-arm"
@@ -73,6 +76,9 @@ const
   QwaBaseDiskName* = "windows.qcow2"
   QwaOverlayDiskName* = "overlay.qcow2"
   QwaInstanceLockName* = ".instance.lock"
+  QwaInstanceProcsName* = ".instance.procs"
+    ## pid + start-time identity of the swtpm and QEMU this launcher started,
+    ## so ``prune`` can stop an orphan without signalling a recycled pid.
   # Disk provisioning modes for ``GOSTI_QEMU_WINDOWS_ARM_DISK_MODE``.
   QwaDiskModeOverlay* = "overlay"   ## qcow2 backing overlay (default)
   QwaDiskModeClone* = "clone"       ## whole-file clone (clonefile/copy)
@@ -495,6 +501,9 @@ when defined(posix):
 
 proc qwaInstanceLockPath*(vmDir: string): string =
   vmDir / QwaInstanceLockName
+
+proc qwaInstanceProcsPath*(vmDir: string): string =
+  vmDir / QwaInstanceProcsName
 
 proc qwaDiskImagePath*(vmDir: string): string =
   ## The disk QEMU boots from: the thin ``overlay.qcow2`` when present
@@ -1090,12 +1099,16 @@ proc createEphemeralInstance*(b: QemuWindowsArmBackend,
 
 proc acquireInstanceLock*(b: QemuWindowsArmBackend, name, vmDir: string) =
   ## Create + hold ``<vmDir>/.instance.lock`` for the instance's lifetime.
-  ## The fd is kept open in ``instanceLockFds``; if this launcher exits or
-  ## crashes the OS drops the lock, which is exactly the liveness signal
-  ## ``prune`` relies on.
+  ## The fd is kept open in ``instanceLockFds`` and marked close-on-exec, so
+  ## swtpm and QEMU started afterwards do not inherit it. If this launcher
+  ## exits or crashes the OS drops the lock, which is exactly the liveness
+  ## signal ``prune`` relies on. A ``flock`` belongs to the open file
+  ## description: without close-on-exec a surviving child would keep the
+  ## lock held and the folder would look live forever.
   when defined(posix):
     let lockPath = qwaInstanceLockPath(vmDir)
-    let fd = posix.open(lockPath.cstring, O_CREAT or O_RDWR, Mode(0o600))
+    let fd = posix.open(lockPath.cstring, O_CREAT or O_RDWR or O_CLOEXEC,
+                        Mode(0o600))
     if fd < 0:
       return
     if c_flock(fd, LockExclusive or LockNonBlock) != 0:
@@ -1110,6 +1123,359 @@ proc releaseInstanceLock*(b: QemuWindowsArmBackend, name: string) =
       discard c_flock(fd, LockUnlock)
       discard posix.close(fd)
       b.instanceLockFds.del(name)
+
+# ---------------------------------------------------------------------------
+# Orphan process identity. ``prune`` may run after the launcher is gone, so
+# it cannot trust a bare pid: the kernel reuses pids. Each recorded process
+# is pid plus a start-time token that is stable for that process's life and
+# different after a reuse. Linux reads ``/proc/<pid>/stat`` field 22; macOS
+# reads ``proc_pidinfo`` start tvsec/tvusec.
+# ---------------------------------------------------------------------------
+
+when defined(macosx):
+  # Use the Darwin headers from C rather than a hand-copied Nim layout of
+  # proc_bsdinfo / proc_vnodepathinfo, whose padding has to match the SDK.
+  {.emit: """
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+#include <sys/proc_info.h>
+#include <libproc.h>
+#ifndef SZOMB
+#define SZOMB 5
+#endif
+static int gosti_qwa_proc_start_token(int pid, char *out, int out_len) {
+  struct proc_bsdinfo info;
+  int n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info));
+  if (n < (int)sizeof(info) || out == NULL || out_len <= 1) return -1;
+  if (info.pbi_status == SZOMB) return -2;
+  if (snprintf(out, (size_t)out_len, "%llu.%llu",
+               (unsigned long long)info.pbi_start_tvsec,
+               (unsigned long long)info.pbi_start_tvusec) <= 0) return -1;
+  return 0;
+}
+static int gosti_qwa_proc_is_zombie(int pid) {
+  struct proc_bsdinfo info;
+  int n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info));
+  return n >= (int)sizeof(info) && info.pbi_status == SZOMB;
+}
+static int gosti_qwa_proc_cwd(int pid, char *out, int out_len) {
+  struct proc_vnodepathinfo info;
+  int n = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, (int)sizeof(info));
+  if (n < (int)sizeof(info) || out == NULL || out_len <= 1) return -1;
+  strncpy(out, info.pvi_cdir.vip_path, (size_t)out_len - 1);
+  out[out_len - 1] = '\0';
+  return 0;
+}
+static int gosti_qwa_proc_cmdline(int pid, char *out, int out_len) {
+  int mib[3];
+  size_t size = 0;
+  char *buf;
+  int argc, i;
+  char *p, *end;
+  if (out == NULL || out_len <= 1) return -1;
+  out[0] = '\0';
+  mib[0] = CTL_KERN;
+  mib[1] = KERN_PROCARGS2;
+  mib[2] = pid;
+  if (sysctl(mib, 3, NULL, &size, NULL, 0) < 0 || size == 0) return -1;
+  buf = (char *)malloc(size);
+  if (buf == NULL) return -1;
+  if (sysctl(mib, 3, buf, &size, NULL, 0) < 0) { free(buf); return -1; }
+  if (size < sizeof(int)) { free(buf); return -1; }
+  memcpy(&argc, buf, sizeof(int));
+  p = buf + sizeof(int);
+  end = buf + size;
+  while (p < end && *p != '\0') p++;
+  while (p < end && *p == '\0') p++;
+  for (i = 0; i < argc && p < end; i++) {
+    size_t len = strnlen(p, (size_t)(end - p));
+    size_t used = strlen(out);
+    if (used + len + 2 >= (size_t)out_len) break;
+    if (used > 0) { out[used] = ' '; out[used + 1] = '\0'; used++; }
+    memcpy(out + used, p, len);
+    out[used + len] = '\0';
+    p += len + 1;
+  }
+  free(buf);
+  return 0;
+}
+static int gosti_qwa_list_pids(int *buf, int buf_bytes) {
+  return proc_listpids(PROC_ALL_PIDS, 0, buf, buf_bytes);
+}
+""".}
+  proc c_gosti_qwa_proc_start_token(pid: cint, output: cstring, outLen: cint): cint
+    {.importc: "gosti_qwa_proc_start_token", nodecl.}
+  proc c_gosti_qwa_proc_is_zombie(pid: cint): cint
+    {.importc: "gosti_qwa_proc_is_zombie", nodecl.}
+  proc c_gosti_qwa_proc_cwd(pid: cint, output: cstring, outLen: cint): cint
+    {.importc: "gosti_qwa_proc_cwd", nodecl.}
+  proc c_gosti_qwa_proc_cmdline(pid: cint, output: cstring, outLen: cint): cint
+    {.importc: "gosti_qwa_proc_cmdline", nodecl.}
+  proc c_gosti_qwa_list_pids(buf: pointer, bufBytes: cint): cint
+    {.importc: "gosti_qwa_list_pids", nodecl.}
+
+proc qwaProcessStartToken*(pid: int): string =
+  ## Kernel start-time identity for ``pid``, or "" when it cannot be read.
+  ## Compared exactly: a recycled pid gets a new token.
+  if pid <= 0:
+    return ""
+  when defined(linux):
+    try:
+      let stat = readFile("/proc/" & $pid & "/stat")
+      let fields = stat[stat.rfind(')') + 2 .. ^1].splitWhitespace()
+      if fields.len < 20:
+        return ""
+      # Field 3 is the state; a zombie is already gone for our purposes.
+      if fields[0] == "Z":
+        return ""
+      return fields[19]  # field 22: starttime in clock ticks since boot
+    except CatchableError:
+      return ""
+  elif defined(macosx):
+    var buf = newString(64)
+    if c_gosti_qwa_proc_start_token(cint(pid), buf.cstring, cint(buf.len)) != 0:
+      return ""
+    return $buf.cstring
+  else:
+    return ""
+
+proc noteQwaInstanceProcess*(vmDir, role: string, pid: int) =
+  ## Record ``pid`` and its start-time token under ``role`` (``qemu`` /
+  ## ``swtpm``) so a later prune can prove the process is the one launched
+  ## for this instance.
+  if vmDir.len == 0 or role.len == 0 or pid <= 0:
+    return
+  let token = qwaProcessStartToken(pid)
+  var kept: seq[string] = @[]
+  let path = qwaInstanceProcsPath(vmDir)
+  if fileExists(path):
+    try:
+      for line in readFile(path).splitLines():
+        let parts = line.splitWhitespace()
+        if parts.len >= 1 and parts[0] != role and parts[0].len > 0 and
+            not parts[0].startsWith("#"):
+          kept.add(line)
+    except CatchableError:
+      discard
+  kept.add(role & " " & $pid & " " & token)
+  try:
+    writeFile(path, kept.join("\n") & "\n")
+  except CatchableError:
+    discard
+
+type
+  QwaRecordedProcess = object
+    role: string
+    pid: int
+    token: string
+
+proc readQwaInstanceProcesses(vmDir: string): tuple[found: bool,
+    procs: seq[QwaRecordedProcess]] =
+  let path = qwaInstanceProcsPath(vmDir)
+  if not fileExists(path):
+    return (false, @[])
+  result.found = true
+  try:
+    for line in readFile(path).splitLines():
+      let parts = line.splitWhitespace()
+      if parts.len < 2 or parts[0].startsWith("#"):
+        continue
+      var rec = QwaRecordedProcess(role: parts[0], token: "")
+      try: rec.pid = parseInt(parts[1])
+      except ValueError: continue
+      if parts.len >= 3:
+        rec.token = parts[2]
+      result.procs.add(rec)
+  except CatchableError:
+    # Unreadable record: treat as present but empty so the caller fails
+    # closed rather than deleting under an unknown process.
+    result.procs = @[]
+
+proc processIsZombie(pid: int): bool =
+  if pid <= 0:
+    return false
+  when defined(linux):
+    try:
+      let stat = readFile("/proc/" & $pid & "/stat")
+      let fields = stat[stat.rfind(')') + 2 .. ^1].splitWhitespace()
+      return fields.len > 0 and fields[0] == "Z"
+    except CatchableError:
+      return false
+  elif defined(macosx):
+    return c_gosti_qwa_proc_is_zombie(cint(pid)) != 0
+  else:
+    return false
+
+proc processMatchesRecord(pid: int, token: string): tuple[alive, proven,
+    matches: bool] =
+  ## ``alive``: a process currently has this pid.
+  ## ``proven``: we could read a start-time token (or the pid is gone).
+  ## ``matches``: the live process is the one that was recorded.
+  if pid <= 0 or not pidAlive(pid) or processIsZombie(pid):
+    return (false, true, false)
+  let current = qwaProcessStartToken(pid)
+  if current.len == 0:
+    if not pidAlive(pid) or processIsZombie(pid):
+      return (false, true, false)
+    return (true, false, false)
+  if token.len == 0:
+    return (true, false, false)
+  (true, true, current == token)
+
+proc stopMatchingProcess(pid: int, token: string, timeoutSec: float): bool =
+  ## SIGTERM then SIGKILL, but only while the live process still matches
+  ## ``token``. Returns true when that process is gone. Never signals a
+  ## pid whose identity cannot be proven or no longer matches.
+  let before = processMatchesRecord(pid, token)
+  if not before.alive:
+    return true
+  if not before.proven or not before.matches:
+    return not before.alive
+  when defined(posix):
+    discard posix.kill(Pid(pid), SIGTERM)
+    let termDeadline = epochTime() + timeoutSec
+    while epochTime() < termDeadline:
+      let now = processMatchesRecord(pid, token)
+      if not now.alive or (now.proven and not now.matches):
+        return true
+      sleep(25)
+    let again = processMatchesRecord(pid, token)
+    if not again.alive or (again.proven and not again.matches):
+      return true
+    if not again.proven or not again.matches:
+      return false
+    discard posix.kill(Pid(pid), SIGKILL)
+    let killDeadline = epochTime() + timeoutSec
+    while epochTime() < killDeadline:
+      let now = processMatchesRecord(pid, token)
+      if not now.alive or (now.proven and not now.matches):
+        return true
+      sleep(25)
+    let last = processMatchesRecord(pid, token)
+    return (not last.alive) or (last.proven and not last.matches)
+  else:
+    return false
+
+proc processCwd(pid: int): string =
+  when defined(linux):
+    try:
+      return expandFilename("/proc/" & $pid & "/cwd")
+    except CatchableError:
+      return ""
+  elif defined(macosx):
+    var buf = newString(1024)
+    if c_gosti_qwa_proc_cwd(cint(pid), buf.cstring, cint(buf.len)) != 0:
+      return ""
+    return $buf.cstring
+  else:
+    return ""
+
+proc processCmdline(pid: int): string =
+  when defined(linux):
+    try:
+      result = readFile("/proc/" & $pid & "/cmdline")
+      result = result.replace('\0', ' ')
+    except CatchableError:
+      result = ""
+  elif defined(macosx):
+    var buf = newString(4096)
+    if c_gosti_qwa_proc_cmdline(cint(pid), buf.cstring, cint(buf.len)) != 0:
+      return ""
+    return $buf.cstring
+  else:
+    result = ""
+
+proc listHostPids(): tuple[ok: bool, pids: seq[int]] =
+  when defined(linux):
+    result.ok = true
+    try:
+      for kind, path in walkDir("/proc"):
+        if kind != pcDir:
+          continue
+        try:
+          result.pids.add(parseInt(extractFilename(path)))
+        except ValueError:
+          discard
+    except CatchableError:
+      result.ok = false
+  elif defined(macosx):
+    var buf: array[8192, cint]
+    let n = c_gosti_qwa_list_pids(addr buf[0], cint(sizeof(buf)))
+    if n <= 0:
+      return (false, @[])
+    result.ok = true
+    let count = int(n) div sizeof(cint)
+    for i in 0 ..< min(count, buf.len):
+      if buf[i] > 0:
+        result.pids.add(int(buf[i]))
+  else:
+    result.ok = false
+
+proc folderHasUnrecordedLiveProcess(vmDir: string): tuple[scanOk, live: bool] =
+  ## For a folder with no process record: true ``live`` when some process
+  ## still has this directory as cwd or names it on its command line. A
+  ## failed scan is reported as ``scanOk = false`` so the caller can spare
+  ## the folder.
+  let target =
+    try: absolutePath(vmDir)
+    except CatchableError: vmDir
+  let listed = listHostPids()
+  if not listed.ok:
+    return (false, true)
+  for pid in listed.pids:
+    if pid == getCurrentProcessId():
+      continue
+    let cwd = processCwd(pid)
+    if cwd.len > 0:
+      let absCwd =
+        try: absolutePath(cwd)
+        except CatchableError: cwd
+      if absCwd == target:
+        return (true, true)
+    let cmd = processCmdline(pid)
+    if cmd.len > 0 and target in cmd:
+      return (true, true)
+  (true, false)
+
+proc reapOrphanedInstanceProcesses*(vmDir: string, dryRun: bool): bool =
+  ## Stop processes that belong to an instance whose launcher is gone.
+  ## Returns true when the folder is safe to remove. Returns false when a
+  ## recorded process is still running, identity cannot be proven, a stop
+  ## times out, or a folder with no record still has a process using it.
+  ## ``dryRun`` never signals: it only answers whether a real reap could
+  ## prove the processes gone or stoppable.
+  let recorded = readQwaInstanceProcesses(vmDir)
+  if recorded.found:
+    if recorded.procs.len == 0:
+      return false
+    for rec in recorded.procs:
+      let state = processMatchesRecord(rec.pid, rec.token)
+      if not state.alive:
+        continue
+      if not state.proven:
+        return false
+      if not state.matches:
+        # Recycled pid: the recorded process is gone. Do not signal.
+        continue
+      if dryRun:
+        continue
+      if not stopMatchingProcess(rec.pid, rec.token, timeoutSec = 2.0):
+        return false
+    if dryRun:
+      return true
+    for rec in recorded.procs:
+      let state = processMatchesRecord(rec.pid, rec.token)
+      if state.alive and (not state.proven or state.matches):
+        return false
+    return true
+  # Earlier versions wrote no record. Do not signal on a scan, and do not
+  # delete while a process still appears to belong to the folder.
+  let scan = folderHasUnrecordedLiveProcess(vmDir)
+  if not scan.scanOk or scan.live:
+    return false
+  true
 
 # ---------------------------------------------------------------------------
 # Process liveness — Runner-Fleet-M3-ARM-Wave MA8.
@@ -2655,6 +3021,7 @@ method revertToBaseline*(b: QemuWindowsArmBackend, baselineName: string): VmHand
     else: 8192
   let swtpmPid = b.startSwtpmInBackground(vmDir)
   b.swtpmPids[name] = swtpmPid
+  noteQwaInstanceProcess(vmDir, "swtpm", swtpmPid)
   var started: tuple[sshPort: int, pid: int]
   try:
     started = b.startQemuWithAllocatedPort(vmDir, cpus, memoryMB)
@@ -2666,6 +3033,7 @@ method revertToBaseline*(b: QemuWindowsArmBackend, baselineName: string): VmHand
   let port = started.sshPort
   let pid = started.pid
   b.qemuPids[name] = pid
+  noteQwaInstanceProcess(vmDir, "qemu", pid)
   let serialPath = vmDir / QwaSerialLogName
   let qmpPath = qwaQmpSocketPath(vmDir)
 
