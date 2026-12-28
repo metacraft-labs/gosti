@@ -21,7 +21,7 @@
       "runnerMigration": {
         "version": "0.1.2",
         "owner": "zah",
-        "followup": "https://github.com/metacraft-labs/metacraft-specs/blob/latest/issues/2026-09-24-ci-runner-mode-policy-conflicts-with-hosted-runner-ban.md"
+        "followup": "2026-09-24-ci-runner-mode-policy-conflicts-with-hosted-runner-ban"
       }
     },
     {
@@ -39,7 +39,7 @@
       "runnerMigration": {
         "version": "0.1.2",
         "owner": "zah",
-        "followup": "https://github.com/metacraft-labs/metacraft-specs/blob/latest/issues/2026-09-24-ci-runner-mode-policy-conflicts-with-hosted-runner-ban.md"
+        "followup": "2026-09-24-ci-runner-mode-policy-conflicts-with-hosted-runner-ban"
       }
     },
     {
@@ -53,7 +53,7 @@
       "runnerMigration": {
         "version": "0.1.2",
         "owner": "zah",
-        "followup": "https://github.com/metacraft-labs/metacraft-specs/blob/latest/issues/2026-09-24-ci-runner-mode-policy-conflicts-with-hosted-runner-ban.md"
+        "followup": "2026-09-24-ci-runner-mode-policy-conflicts-with-hosted-runner-ban"
       },
       "assets": [
         "{product}-{version}-windows-x86_64.zip",
@@ -71,7 +71,7 @@
       "runnerMigration": {
         "version": "0.1.2",
         "owner": "zah",
-        "followup": "https://github.com/metacraft-labs/metacraft-specs/blob/latest/issues/2026-09-29-windows-arm64-release-runner-migration.md"
+        "followup": "2026-09-29-windows-arm64-release-runner-migration"
       }
     }
   ],
