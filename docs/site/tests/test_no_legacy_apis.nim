@@ -52,7 +52,7 @@ proc scanDocsSite(): LegacyApiScan =
     [ScanRoot(dir: "src", product: true, minFiles: 7),
      ScanRoot(dir: "tests", product: false, minFiles: 1)],
     required = ["src/main.nim", "src/build.nim", "src/dev.nim", "src/ssr.nim",
-                "tests/test_site_builds.nim"],
+                "tests/test_site_builds.nim", "tests/test_built_client.nim"],
     skipDirs = ["build", "nimcache", "public", "node_modules", "framework_src"],
     skipFiles = [currentSourcePath()])
 
