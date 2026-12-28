@@ -5,7 +5,6 @@ name: Release
 on:
   workflow_dispatch:
   push:
-    branches: [release/unified-0.1.0]
     tags: ['v*']
 
 permissions:
@@ -14,8 +13,12 @@ permissions:
 
 jobs:
   release:
-    uses: metacraft-labs/metacraft-github-actions/.github/workflows/release-tools.yml@7f7bc6acd818fa88cde01a5985977e4c818c7eaa
+    uses: metacraft-labs/metacraft-github-actions/.github/workflows/release-tools.yml@a4276c79a0599169b6fd036a7d99640eb6dc51dc
     with:
-      tooling-ref: 7f7bc6acd818fa88cde01a5985977e4c818c7eaa
+      tooling-ref: a4276c79a0599169b6fd036a7d99640eb6dc51dc
       nix-shell: release
-    secrets: inherit
+    # By name, not `inherit`: the shared workflow gets these two and nothing
+    # else this repository can read. It must declare each name it is given.
+    secrets:
+      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+      CI_TOKEN_PROVIDER_PRIVATE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
