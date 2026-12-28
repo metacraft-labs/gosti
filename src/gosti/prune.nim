@@ -13,6 +13,12 @@
 ## instance:
 ##   * qemu-windows-arm instance dirs carry a per-instance advisory lock; a
 ##     held lock means the owner is alive (race-free, PID-recycle proof).
+##     The lock is close-on-exec, so a surviving QEMU does not keep it.
+##     Once the owner is gone, prune stops the instance's recorded
+##     processes only when pid AND start time still match, then removes
+##     the folder. An unproven identity, a stop that times out, or a
+##     pre-record folder that still has a process using it is reported
+##     live and left in place.
 ##   * tart clones and legacy instance dirs fall back to the creator PID
 ##     embedded in the name, paired with an age guard so a recycled PID
 ##     cannot mask a genuine orphan.
@@ -118,6 +124,14 @@ proc pruneQemuInstances(scope: PruneScope, ageSec: int, rep: var PruneReport) =
       continue
     if ageSec > 0 and instanceAgeSec(name, path) < ageSec:
       rep.freshInstanceDirs.add(path)
+      continue
+    # Owner is gone and the folder is in scope and old enough. Stop the
+    # instance processes before deleting: with close-on-exec the lock no
+    # longer means QEMU has exited. Age and prefix were checked first, so
+    # a fresh or out-of-scope folder is never signalled. dryRun signals
+    # nothing.
+    if not reapOrphanedInstanceProcesses(path, scope.dryRun):
+      rep.liveInstanceDirs.add(path)
       continue
     let sz = dirSizeBytes(path)
     if not scope.dryRun:
