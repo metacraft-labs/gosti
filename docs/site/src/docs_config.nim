@@ -29,8 +29,9 @@ proc gostiDocsConfig*(basePath = "/gosti"): DocsConfig =
     sectionOrder: @["getting_started", "guides", "reference"],
     footerHtml: "Built by <a href=\"https://github.com/metacraft-labs\">metacraft-labs</a>",
     # Ship + inject the compiled client app on every page (theme toggle, live
-    # search, sidebar collapse). The bundle is `src/main.nim`; the asset-hash
-    # pass rewrites this placeholder to the cache-busted filename.
+    # search, sidebar collapse, mobile drawer, tabs, copy-code). The bundle is
+    # `src/main.nim`; the asset-hash pass rewrites this placeholder to the
+    # cache-busted filename.
     appScriptHref: defaultAppScriptUrl,
     # Render all sidebar sections default-expanded so links are navigable on a
     # plain page load even before/without the client JS.

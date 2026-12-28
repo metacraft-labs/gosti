@@ -13,6 +13,8 @@ src/ssr
 src/build
 src/dev
 tests/test_site_builds
+tests/test_built_client
+tests/test_no_legacy_apis
 
 # `nim js` writes its output next to the compiled .nim file unless -o: is given.
 src/**/*.js

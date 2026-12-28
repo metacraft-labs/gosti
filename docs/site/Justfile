@@ -9,9 +9,10 @@
 #   nix develop ./docs/site -c just --justfile docs/site/Justfile --working-directory docs/site build
 
 # The site's tests: the retired-async-API gate first (it reads the sources
-# only), then the SSG smoke + basePath test.
+# only), then the SSG smoke + basePath test, then the built client in Chrome.
 test: test-no-legacy-apis
     nim c -r --hints:off tests/test_site_builds.nim
+    nim c -r --hints:off tests/test_built_client.nim
 
 # Fails when a source or test of the site uses IsoNim's retired resource,
 # suspense or transition API, or product code keeps the hand-written async
