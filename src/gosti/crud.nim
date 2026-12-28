@@ -436,6 +436,16 @@ proc deleteVm(session: CrudSession, p: CrudParams): JsonNode =
   let rec = requireRecord(session, p.name)
   if rec.handle != nil:
     session.backend.stopAndCleanup(rec.handle, deleteVm = true)
+    # ``stopAndCleanup`` never raises, also when it could not delete. Keep the
+    # record of an instance the backend still has, or nothing tracks it.
+    var presence = ipUnknown
+    try: presence = session.backend.instancePresence(rec.handle)
+    except CatchableError: discard
+    if session.backend.deleteRemovesInstance() and
+        presence in {ipRunning, ipStopped}:
+      raise newCrudError(cekBackendError,
+        "vm '" & p.name & "' was not deleted: the backend still reports it " &
+        $presence)
   session.drop(p.name)
   %*{"name": p.name, "deleted": true, "state": $vsStopped}
 
@@ -457,7 +467,11 @@ proc execVm(session: CrudSession, p: CrudParams): JsonNode =
   # PR-3: fold --cwd/--run-as/--timeout into a portable argv wrap before the
   # backend ever sees it. No VmBackend change — the guest runs the wrapper.
   let argv = wrapExecArgv(p.argv, p.cwd, p.runAs, p.execTimeoutSec)
-  let r = session.backend.execInGuest(handle, p.env, argv)
+  # ``--timeout`` is enforced in the guest, and 0 means none. The host allows
+  # a minute more, for a guest or client that does not come back.
+  let hostLimit = if p.execTimeoutSec > 0: p.execTimeoutSec + 60 else: 0
+  let r = session.backend.execInGuest(handle, p.env, argv,
+                                      timeoutSec = hostLimit)
   %*{
     "exit_code": r.exitCode,
     "stdout": r.stdout,
