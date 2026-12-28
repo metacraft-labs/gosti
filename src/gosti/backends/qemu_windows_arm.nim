@@ -1293,7 +1293,9 @@ proc readQwaInstanceProcesses(vmDir: string): tuple[found: bool,
     # closed rather than deleting under an unknown process.
     result.procs = @[]
 
-proc processIsZombie(pid: int): bool =
+proc qwaProcessIsZombie*(pid: int): bool =
+  ## True when ``pid`` exists only as a zombie. ``kill(pid, 0)`` still
+  ## succeeds for a zombie, so prune and the tests treat this as gone.
   if pid <= 0:
     return false
   when defined(linux):
@@ -1308,16 +1310,20 @@ proc processIsZombie(pid: int): bool =
   else:
     return false
 
+proc qwaProcessStillRunning*(pid: int): bool =
+  ## Product liveness for an instance child: a zombie is already gone.
+  pidAlive(pid) and not qwaProcessIsZombie(pid)
+
 proc processMatchesRecord(pid: int, token: string): tuple[alive, proven,
     matches: bool] =
   ## ``alive``: a process currently has this pid.
   ## ``proven``: we could read a start-time token (or the pid is gone).
   ## ``matches``: the live process is the one that was recorded.
-  if pid <= 0 or not pidAlive(pid) or processIsZombie(pid):
+  if pid <= 0 or not qwaProcessStillRunning(pid):
     return (false, true, false)
   let current = qwaProcessStartToken(pid)
   if current.len == 0:
-    if not pidAlive(pid) or processIsZombie(pid):
+    if not qwaProcessStillRunning(pid):
       return (false, true, false)
     return (true, false, false)
   if token.len == 0:
@@ -1413,42 +1419,83 @@ proc listHostPids(): tuple[ok: bool, pids: seq[int]] =
   else:
     result.ok = false
 
-proc folderHasUnrecordedLiveProcess(vmDir: string): tuple[scanOk, live: bool] =
-  ## For a folder with no process record: true ``live`` when some process
-  ## still has this directory as cwd or names it on its command line. A
-  ## failed scan is reported as ``scanOk = false`` so the caller can spare
-  ## the folder.
-  let target =
+proc resolvedPath(path: string): string =
+  ## ``absolutePath`` keeps a symlink in the spelling; ``expandFilename``
+  ## resolves it. On macOS ``/var`` is itself a link, so prune must compare
+  ## resolved paths or it misses the process that still uses the folder.
+  try:
+    return expandFilename(path)
+  except CatchableError:
+    try:
+      return absolutePath(path)
+    except CatchableError:
+      return path
+
+proc cmdlineNamesFolder(cmd, rawTarget, resolvedTarget: string): bool =
+  if cmd.len == 0:
+    return false
+  if rawTarget.len > 0 and rawTarget in cmd:
+    return true
+  if resolvedTarget.len > 0 and resolvedTarget in cmd:
+    return true
+  false
+
+proc folderHasUnrecordedLiveProcess(vmDir: string,
+                                    ignorePids: seq[int] = @[]): tuple[scanOk, live: bool] =
+  ## True ``live`` when some process still has this directory as cwd or
+  ## names it on its command line. A failed scan is ``scanOk = false`` so
+  ## the caller can spare the folder. Windows has no scan; callers keep
+  ## today's Windows behaviour and do not treat a failed scan as live.
+  ## ``ignorePids`` are recorded children a dry-run has already judged
+  ## stoppable; they still occupy the folder until a real reap.
+  when defined(windows):
+    return (true, false)
+  let rawTarget =
     try: absolutePath(vmDir)
     except CatchableError: vmDir
+  let resolvedTarget = resolvedPath(vmDir)
   let listed = listHostPids()
   if not listed.ok:
     return (false, true)
   for pid in listed.pids:
-    if pid == getCurrentProcessId():
+    if pid == getCurrentProcessId() or pid in ignorePids:
+      continue
+    if not qwaProcessStillRunning(pid):
       continue
     let cwd = processCwd(pid)
-    if cwd.len > 0:
-      let absCwd =
-        try: absolutePath(cwd)
-        except CatchableError: cwd
-      if absCwd == target:
-        return (true, true)
-    let cmd = processCmdline(pid)
-    if cmd.len > 0 and target in cmd:
+    if cwd.len > 0 and resolvedPath(cwd) == resolvedTarget:
+      return (true, true)
+    if cmdlineNamesFolder(processCmdline(pid), rawTarget, resolvedTarget):
       return (true, true)
   (true, false)
+
+proc recordIsComplete(procs: seq[QwaRecordedProcess]): bool =
+  ## Per-job launch records both children. A record that names only one of
+  ## them is from a launcher that died mid-start and must not authorise
+  ## deletion.
+  var sawQemu = false
+  var sawSwtpm = false
+  for rec in procs:
+    if rec.role == "qemu":
+      sawQemu = true
+    elif rec.role == "swtpm":
+      sawSwtpm = true
+  sawQemu and sawSwtpm
+
+proc folderScanAllowsRemoval(vmDir: string, ignorePids: seq[int] = @[]): bool =
+  let scan = folderHasUnrecordedLiveProcess(vmDir, ignorePids)
+  scan.scanOk and not scan.live
 
 proc reapOrphanedInstanceProcesses*(vmDir: string, dryRun: bool): bool =
   ## Stop processes that belong to an instance whose launcher is gone.
   ## Returns true when the folder is safe to remove. Returns false when a
   ## recorded process is still running, identity cannot be proven, a stop
-  ## times out, or a folder with no record still has a process using it.
-  ## ``dryRun`` never signals: it only answers whether a real reap could
-  ## prove the processes gone or stoppable.
+  ## times out, the record is incomplete, or a process still uses the
+  ## folder. ``dryRun`` never signals: it only answers whether a real reap
+  ## could prove the processes gone or stoppable.
   let recorded = readQwaInstanceProcesses(vmDir)
   if recorded.found:
-    if recorded.procs.len == 0:
+    if recorded.procs.len == 0 or not recordIsComplete(recorded.procs):
       return false
     for rec in recorded.procs:
       let state = processMatchesRecord(rec.pid, rec.token)
@@ -1464,18 +1511,22 @@ proc reapOrphanedInstanceProcesses*(vmDir: string, dryRun: bool): bool =
       if not stopMatchingProcess(rec.pid, rec.token, timeoutSec = 2.0):
         return false
     if dryRun:
-      return true
+      # Dry-run does not stop anything, so a still-running recorded
+      # process is reported as reclaimable only when a real reap could
+      # stop it. The folder scan still runs: an unrecorded user of the
+      # folder keeps it.
+      var recordedPids: seq[int] = @[]
+      for rec in recorded.procs:
+        recordedPids.add(rec.pid)
+      return folderScanAllowsRemoval(vmDir, recordedPids)
     for rec in recorded.procs:
       let state = processMatchesRecord(rec.pid, rec.token)
       if state.alive and (not state.proven or state.matches):
         return false
-    return true
+    return folderScanAllowsRemoval(vmDir)
   # Earlier versions wrote no record. Do not signal on a scan, and do not
   # delete while a process still appears to belong to the folder.
-  let scan = folderHasUnrecordedLiveProcess(vmDir)
-  if not scan.scanOk or scan.live:
-    return false
-  true
+  folderScanAllowsRemoval(vmDir)
 
 # ---------------------------------------------------------------------------
 # Process liveness — Runner-Fleet-M3-ARM-Wave MA8.
@@ -1730,6 +1781,9 @@ proc startSwtpmInBackground*(b: QemuWindowsArmBackend, vmDir: string,
   defer: p.close()
   result = p.processID
   forgetChildExit(result)
+  # Record immediately: the socket wait below can outlive a crashed
+  # launcher, and prune must see this child even if QEMU never starts.
+  noteQwaInstanceProcess(vmDir, "swtpm", result)
   let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
   try:
     while true:
@@ -1762,6 +1816,11 @@ proc startQemuArgvInBackground*(b: QemuWindowsArmBackend, vmDir: string,
   result = p.processID
   # A recycled pid must not inherit the exit status of whatever held it last.
   forgetChildExit(result)
+  # Record immediately: ``startQemuWithAllocatedPort`` waits for the SSH
+  # port after this returns the pid to its caller only once that wait
+  # succeeds. A launcher that dies during the wait must still leave QEMU
+  # named in the record.
+  noteQwaInstanceProcess(vmDir, "qemu", result)
 
 proc startQemuInBackground*(b: QemuWindowsArmBackend, vmDir: string,
                             sshPort, cpus, memoryMB: int): int =
@@ -3021,7 +3080,6 @@ method revertToBaseline*(b: QemuWindowsArmBackend, baselineName: string): VmHand
     else: 8192
   let swtpmPid = b.startSwtpmInBackground(vmDir)
   b.swtpmPids[name] = swtpmPid
-  noteQwaInstanceProcess(vmDir, "swtpm", swtpmPid)
   var started: tuple[sshPort: int, pid: int]
   try:
     started = b.startQemuWithAllocatedPort(vmDir, cpus, memoryMB)
@@ -3033,7 +3091,6 @@ method revertToBaseline*(b: QemuWindowsArmBackend, baselineName: string): VmHand
   let port = started.sshPort
   let pid = started.pid
   b.qemuPids[name] = pid
-  noteQwaInstanceProcess(vmDir, "qemu", pid)
   let serialPath = vmDir / QwaSerialLogName
   let qmpPath = qwaQmpSocketPath(vmDir)
 
