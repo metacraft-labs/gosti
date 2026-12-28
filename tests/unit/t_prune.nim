@@ -32,11 +32,15 @@ when defined(posix):
       raise newException(IOError, "sleep is not on PATH")
 
   proc startSleep(workingDir = ""): Process =
+    ## Invoke the PATH name, not ``findExe``'s result. On Nix, ``sleep`` is a
+    ## symlink to the coreutils multicall binary; starting that resolved path
+    ## with only a duration argument exits immediately.
+    discard findSleep()
     if workingDir.len > 0:
-      startProcess(findSleep(), args = @["120"], workingDir = workingDir,
+      startProcess("sleep", args = @["120"], workingDir = workingDir,
                    options = {poUsePath})
     else:
-      startProcess(findSleep(), args = @["120"], options = {poUsePath})
+      startProcess("sleep", args = @["120"], options = {poUsePath})
 
   proc runLockLauncher() =
     ## Re-exec entry: take the instance lock the way a launcher does, start a
