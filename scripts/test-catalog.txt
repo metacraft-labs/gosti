@@ -54,6 +54,9 @@ test all tests/e2e/t_crud_store_roundtrip.nim
 # read-only CD-ROM. Pure-function gate (seed round-trip + domain-XML render +
 # capability signal) — no libvirtd, no VM. Live cloud-init boot is a follow-up.
 test all tests/unit/t_libvirt_nocloud_seed.nim
+# libvirt run --ephemeral --no-network / --data-iso: the rendered domain XML
+# (no interface; a read-only cdrom at sdc) and the CLI's checks. Pure functions.
+test all tests/unit/t_libvirt_ephemeral_no_network_data_iso.nim
 test all tests/unit/t_libvirt_baseline_off.nim
 test all tests/unit/t_guest_scripts.nim
 test all tests/unit/t_cli_probe.nim

@@ -85,6 +85,14 @@ type
     screenshotPath*: string
     screenshotDelaySec*: int
     sshForwardPort*: int
+    noNetwork*: bool             ## ``--no-network`` — libvirt run --ephemeral:
+                                 ## the clone gets no network interface.
+    dataIso*: string             ## ``--data-iso <path>`` — libvirt run
+                                 ## --ephemeral: a caller-owned ISO attached
+                                 ## read-only; never removed by the teardown.
+    dataDiskGB*: int             ## ``--data-disk-gb <n>`` — libvirt run
+                                 ## --ephemeral: a fresh writable data disk,
+                                 ## removed with the overlay.
     sshUser*: string
     sshPasswordEnv*: string
     sshPrivateKey*: string
@@ -514,6 +522,21 @@ Common flags:
   --ssh-known-hosts <path>       `boot`: persist and verify the guest host key.
   --ssh-host-key-alias <name>    `boot`: stable host identity across forwarded
                                   port changes; requires --ssh-known-hosts.
+  --no-network                    libvirt run --ephemeral only: the clone
+                                  gets no network interface at all (no NIC
+                                  of any kind). Refused with
+                                  --ssh-forward-port.
+  --data-iso <path>               libvirt run --ephemeral only: attach this
+                                  existing ISO read-only as a CD-ROM. The
+                                  caller owns it; the teardown never
+                                  removes it. Quotes, <, >, & and control
+                                  characters in the path are refused. With
+                                  qemu:///system libvirt may give the file to
+                                  the qemu user on start; use qemu:///session
+                                  to keep it the caller's.
+  --data-disk-gb <n>              libvirt run --ephemeral only: a fresh,
+                                  empty, writable qcow2 disk of n GiB at
+                                  vdb, removed with the clone's overlay.
   --cpus <int>                    Backend default applies when omitted.
   --vcpu <int>                    Alias for --cpus (canonical libvirt M4 shape).
   --memory-mb <int>
@@ -1009,6 +1032,25 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
         raise newException(ValueError,
           "--screenshot-delay-sec expects a non-negative integer")
       inc i
+    of "--no-network":
+      result.noNetwork = true
+      inc i
+    of "--data-iso":
+      inc i
+      if i >= args.len:
+        raise newException(ValueError, "--data-iso requires a path")
+      result.dataIso = checkedDataIsoPath(args[i])
+      inc i
+    of "--data-disk-gb":
+      inc i
+      if i >= args.len:
+        raise newException(ValueError, "--data-disk-gb requires a size in GiB")
+      try: result.dataDiskGB = parseInt(args[i])
+      except ValueError:
+        raise newException(ValueError, "--data-disk-gb expects a positive integer")
+      if result.dataDiskGB <= 0 or result.dataDiskGB > 4096:
+        raise newException(ValueError, "--data-disk-gb expects 1 to 4096")
+      inc i
     of "--ssh-forward-port":
       inc i
       if args[i] == "auto":
@@ -1373,6 +1415,14 @@ proc parseCliOpts*(args: seq[string]): CliOpts =
   if result.sshHostKeyAlias.anyIt(it.isSpaceAscii or ord(it) < 32):
     raise newException(ValueError,
       "--ssh-host-key-alias must not contain whitespace or control characters")
+  if result.noNetwork or result.dataIso.len > 0 or result.dataDiskGB > 0:
+    if result.subcommand != "run" or not result.ephemeral or
+       result.backend.toLowerAscii() != $biLibvirt:
+      raise newException(ValueError,
+        "--no-network/--data-iso/--data-disk-gb require run --ephemeral --backend libvirt")
+    if result.noNetwork and result.sshForwardPort != 0:
+      raise newException(ValueError,
+        "--no-network cannot be combined with --ssh-forward-port")
   if result.incusSecurityNesting or result.incusNestedKvm or
       result.incusProfiles.len > 0 or result.incusShareHostNixStore or
       result.incusReprobuildStore.len > 0 or
@@ -2541,7 +2591,10 @@ proc cmdRunEphemeral(opts: CliOpts): int =
     uefiNvram: uefiNvram,
     diskGB: effectiveDiskGB(opts),
     diskGBDefaulted: opts.diskGB <= 0,
-    sshForwardPort: sshForwardPort)
+    sshForwardPort: sshForwardPort,
+    noNetwork: opts.noNetwork,
+    dataIso: opts.dataIso,
+    dataDiskGB: opts.dataDiskGB)
   if sshForwardPort != 0 and not opts.keepEphemeral:
     # SSH probe: boot, wait for SSH, run the command, tear down.
     logEvent(opts.logFormat, "info", "ephemeral clone: boot",
@@ -2780,6 +2833,7 @@ proc cmdEphemeralDestroy(opts: CliOpts): int =
   if not selected.present:
     for path in [lb.overlayPathFor(opts.baseline),
         lb.configDriveIsoPathFor(opts.baseline),
+        lb.dataDiskPathFor(opts.baseline),
         lb.imagePoolDir / (opts.baseline & "_VARS.fd")]:
       if fileExists(path) or symlinkExists(path):
         raise newGostiError($biLibvirt, lpCleanup,
@@ -2796,6 +2850,9 @@ proc cmdEphemeralDestroy(opts: CliOpts): int =
   # they are removed only if present (a tiny-Linux clone has neither).
   extra["configDriveIso"] = lb.configDriveIsoPathFor(opts.baseline)
   extra["noCloudSeedIso"] = lb.noCloudSeedIsoPathFor(opts.baseline)
+  # A --data-disk-gb disk is per-job too; like the others it is removed only
+  # when it is attached to the selected domain.
+  extra["dataDiskPath"] = lb.dataDiskPathFor(opts.baseline)
   extra["uefiNvram"] = lb.imagePoolDir / (opts.baseline & "_VARS.fd")
   let vm = VmHandle(
     backend: lb,

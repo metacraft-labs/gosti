@@ -680,6 +680,41 @@ type
                                  ## guest's port 22. ``qemu:///session`` has no
                                  ## ``default`` network, so this is the only
                                  ## way to reach a firmware-boot guest there.
+    noNetwork*: bool             ## true => the domain gets NO network
+                                 ## interface at all, on either boot path.
+                                 ## Refused together with ``sshForwardPort``.
+    dataIso*: string             ## optional: absolute path to a caller-owned
+                                 ## ISO attached read-only as a CD-ROM at
+                                 ## ``sdc`` (``sda``/``sdb`` are the config
+                                 ## drive and NoCloud seed slots). The caller
+                                 ## creates and deletes it; the clone's
+                                 ## teardown never removes it.
+    dataDiskGB*: int             ## >0 => a fresh, empty, writable qcow2 data
+                                 ## disk of this many GiB at ``vdb``, made next
+                                 ## to the overlay and removed with it.
+
+proc dataDiskPathFor*(b: LibvirtBackend, name: string): string =
+  ## Per-job writable data disk, named ``<domain>.data.qcow2`` so the teardown
+  ## removes exactly it.
+  b.imagePoolDir / (name & ".data.qcow2")
+
+proc checkedDataIsoPath*(path: string): string =
+  ## ``path`` as the absolute path of an existing regular file that can be
+  ## placed in a domain XML attribute as it is. The XML is built by
+  ## concatenation, so a quote, an angle bracket, an ampersand or a control
+  ## character is refused rather than escaped.
+  if path.len == 0:
+    raise newException(ValueError, "--data-iso requires a path")
+  # Checked on the ABSOLUTE path: a relative one takes the current directory,
+  # and that lands in the XML too.
+  result = absolutePath(path)
+  for c in result:
+    if c in {'\'', '"', '<', '>', '&'} or ord(c) < 32 or ord(c) == 127:
+      raise newException(ValueError,
+        "--data-iso: the path must not contain quotes, <, >, & or control characters")
+  if symlinkExists(result) or not fileExists(result):
+    raise newException(ValueError,
+      "--data-iso: not a regular file (or a symbolic link): " & result)
 
 proc configDriveIsoPathFor*(b: LibvirtBackend, name: string): string =
   ## Per-job config-drive ISO path, named ``<domain>.config-drive.iso`` so
@@ -836,8 +871,32 @@ proc buildEphemeralDomainXml*(b: LibvirtBackend, spec: EphemeralCloneSpec,
   # metadata endpoint. A direct-kernel tiny-Linux golden does not (it
   # self-terminates without networking); we only add the NIC for the
   # firmware-boot path so the existing M2 tiny-golden gate is unchanged.
+  # A data ISO the caller supplies (``dataIso``), read-only at ``sdc``.
+  var dataIsoDisk = ""
+  if spec.dataIso.len > 0:
+    dataIsoDisk =
+      "    <disk type='file' device='cdrom'>\n" &
+      "      <driver name='qemu' type='raw'/>\n" &
+      "      <source file='" & spec.dataIso & "'/>\n" &
+      "      <target dev='sdc' bus='sata'/>\n" &
+      "      <readonly/>\n" &
+      "    </disk>\n"
+  # A fresh writable data disk (``dataDiskGB``) at ``vdb``.
+  var dataDisk = ""
+  if spec.dataDiskGB > 0:
+    dataDisk =
+      "    <disk type='file' device='disk'>\n" &
+      "      <driver name='qemu' type='qcow2'/>\n" &
+      "      <source file='" & b.dataDiskPathFor(spec.name) & "'/>\n" &
+      "      <target dev='vdb' bus='virtio'/>\n" &
+      "    </disk>\n"
+  # ``noNetwork`` drops the interface on every path; libvirt starts QEMU with
+  # -nodefaults, so the domain then has no network device at all.
   var netIface = ""
-  if spec.kernel.len == 0:
+  if spec.noNetwork and spec.sshForwardPort > 0:
+    raise newException(ValueError,
+      "an ephemeral clone without network cannot have an SSH forward")
+  if spec.kernel.len == 0 and not spec.noNetwork:
     netIface =
       if spec.sshForwardPort > 0:
         # The loopback forward is added through the monitor after start
@@ -894,8 +953,10 @@ proc buildEphemeralDomainXml*(b: LibvirtBackend, spec: EphemeralCloneSpec,
     "      <source file='" & overlayPath & "'/>\n" &
     "      <target dev='vda' bus='virtio'/>\n" &
     "    </disk>\n" &
+    dataDisk &
     configDriveDisk &
     noCloudSeedDisk &
+    dataIsoDisk &
     netIface &
     "    <serial type='file'>\n" &
     "      <source path='" & serialLogPath & "'/>\n" &
@@ -1082,7 +1143,7 @@ proc cleanupAcquiredDomain*(b: LibvirtBackend, selected: VmHandle,
     if not owner.present:
       raise newException(GostiError, "selected domain vanished before cleanup")
     let sources = b.cleanupDomainFiles(vm.extra["cleanupUuid"])
-    for key in ["overlayPath", "configDriveIso", "noCloudSeedIso"]:
+    for key in ["overlayPath", "configDriveIso", "noCloudSeedIso", "dataDiskPath"]:
       let path = vm.extra.getOrDefault(key)
       if path.len > 0 and (fileExists(path) or symlinkExists(path) or dirExists(path)):
         if absolutePath(path) notin sources:
@@ -1243,6 +1304,16 @@ method provisionEphemeralClone*(b: LibvirtBackend,
       if created.exitCode != 0:
         raise newGostiError($b.id, lpProvisioning,
           "qemu-img create failed: " & created.stdout & created.stderr)
+      if spec.dataDiskGB > 0:
+        let dataDisk = b.dataDiskPathFor(spec.name)
+        if fileExists(dataDisk) or symlinkExists(dataDisk) or dirExists(dataDisk):
+          raise newException(IOError, "ephemeral data disk already exists: " & dataDisk)
+        let made = runProcessCapture(@[b.qemuImgCmd, "create", "-f", "qcow2",
+          dataDisk, $spec.dataDiskGB & "G"], timeoutSec = 60)
+        if fileExists(dataDisk): result.retainCleanupArtifact(dataDisk)
+        if made.exitCode != 0:
+          raise newGostiError($b.id, lpProvisioning,
+            "qemu-img create (data disk) failed: " & made.stdout & made.stderr)
       createDir(parentDir(serialPath))
       writeFile(serialPath, "")
       createDir(parentDir(xmlPath))
